@@ -1,8 +1,17 @@
 <div class="module-card col-sm-10 col-md-8 @if (!empty($module['active'])) active @elseif (empty($module['installed'])) not-installed @endif" id="module-{{ $module['alias'] }}" data-alias="{{ $module['alias'] }}">
 	@if (!empty($module['img']))
-		<img src="{{ $module['img'] }}" />
+		@php
+			// Root-relative paths have to include the installation's base path
+			// when FreeScout is installed in a subdirectory.
+			// Leave absolute URLs (and data: URIs) untouched.
+			$module_img = $module['img'];
+			if (substr($module_img, 0, 1) === '/' && substr($module_img, 0, 2) !== '//') {
+				$module_img = asset($module_img);
+			}
+		@endphp
+		<img src="{{ $module_img }}" />
 	@else
-		<img src="{{ App\Module::IMG_DEFAULT }}" />
+		<img src="{{ asset(App\Module::IMG_DEFAULT) }}" />
 	@endif
 	<div class="module-wrap">
 	    <h4>{{ App\Module::formatName($module['name']) }}@if (empty($module['installed'])) <span class="label label-lightgrey">{{ __('Not Installed') }}</span>@elseif (empty($module['active'])) <span class="label label-lightgrey">{{ __('Inactive') }}</span>@else <span class="label label-success">{{ __('Active') }}</span>@endif</h4>
@@ -47,7 +56,7 @@
 					<button type="submit" class="btn btn-default deactivate-trigger" data-loading-text="{{ __('Deactivating') }}…">{{ __('Deactivate') }}</button>
 				@elseif (!empty($module['activated']))
 					<button type="submit" class="btn btn-primary activate-trigger" data-loading-text="{{ __('Activating') }}…">{{ __('Activate') }}</button>
-				@else
+				@elseif (empty($third_party))
 					<form action="" class="install-module-form" data-module-alias="{{ $module['alias'] }}">
 					<div class="input-group">
 						<input type="text" class="form-control license-key" placeholder="{{ __('License Key') }}" value="{{ App\Module::getLicense($module['alias']) }}" required="required">

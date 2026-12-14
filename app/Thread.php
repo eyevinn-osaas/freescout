@@ -158,6 +158,8 @@ class Thread extends Model
 
     // Metas.
     const META_CONVERSATION_HISTORY = 'ch';
+    // Chat conversations: the reply has to be also sent to the customer by email.
+    const META_CHAT_SEND_EMAIL = 'chat_email';
     const META_PREV_CONVERSATION = 'pc';
     const META_MERGED_WITH_CONV = 'mwc';
     const META_MERGED_INTO_CONV = 'mic';
@@ -298,7 +300,7 @@ class Thread extends Model
      *
      * @return string
      */
-    public function getCleanBody($body = '')
+    public function getCleanBody($body = '', $escape_non_ascii_characters = false)
     {
         if (!$body) {
             $body = $this->body;
@@ -318,22 +320,90 @@ class Thread extends Model
 
         // Take care of MSO-comments.
         // https://github.com/freescout-help-desk/freescout/issues/5068
+        // With large texts preg_replace() may return null (PCRE limits are hit),
+        // in this case the previous value of the body has to be kept.
+        // https://github.com/freescout-help-desk/freescout/issues/5797
         // Step 1: Completely remove the MSO-specific blocks.
         // The 's' flag allows '.' to match newlines, and 'i' makes it case-insensitive.
-        $body = preg_replace('/<!--\[if mso\]>.*?<!\[endif\]-->/is', '', $body);
+        $new_body = preg_replace('/<!--\[if mso\]>.*?<!\[endif\]-->/is', '', $body);
+        if ($new_body !== null) {
+            $body = $new_body;
+        } else {
+            unset($new_body);
+        }
         // Step 2: Unwrap the standard HTML from the "not mso" comments.
         // This reveals the standard <a> tag for the purifier.
-        $body = preg_replace('/<!--\[if !mso\]><!--\s*-->(.*?)<!--\s*<!\[endif\]-->/is', '$1', $body);
+        $body = preg_replace('/<!--\[if !mso\]><!--\s*-->(.*?)<!--\s*<!\[endif\]-->/is', '$1', $body) ?: $body;
 
         // Remove only the <!--[if !mso]><!--> and <!--<![endif]--> around the elements.
         // https://github.com/freescout-helpdesk/freescout/pull/3865#issuecomment-1990758149
-        $body = preg_replace('/<!\-\-\[if [^>]+\]><!\-\->(.*?)<![ ]+\-\-<!\[endif\]\-\->/s', '$1', $body);
+        $body = preg_replace('/<!\-\-\[if [^>]+\]><!\-\->(.*?)<![ ]+\-\-<!\[endif\]\-\->/s', '$1', $body) ?: $body;
+
+        // Remove Outlook "downlevel-revealed" conditional comments (<![if !vml]>...<![endif]>),
+        // preserving the data inside. Browsers ignore them, but the purifier escapes them as text.
+        // Emails fetched before the fix have them already escaped (&lt;![if !vml]&gt;) in the DB.
+        $body = preg_replace('/(?:<|&lt;)!\[(?:if\s[^\]]*|endif)\](?:>|&gt;)/i', '', $body) ?: $body;
 
         // https://github.com/freescout-helpdesk/freescout/issues/3894
         // Remove <!--[if !mso]><!--> and <!--<![endif]--> comments, preserving the data inside
         //$body = preg_replace('/(<!\-\-\[if [^>]+\]>|<!\[endif\]\-\->)/', '', $body);
 
-        return \Helper::purifyHtml($body);
+        // This option causes issues on some instances:
+        // https://github.com/freescout-help-desk/freescout/issues/5481#issuecomment-5113750894
+        if ($escape_non_ascii_characters) {
+            \Config::set('purifier.settings.default.Core.EscapeNonASCIICharacters', true);
+        }
+
+        // Plain text bodies (for example, created via API or by old End-User Portal versions)
+        // have to be converted to HTML, as AutoParagraph is disabled in Purifier config.
+        // https://github.com/freescout-help-desk/freescout/issues/5850
+        $body = self::plainTextToHtml($body);
+
+        $body = \Helper::purifyHtml($body);
+
+        if ($escape_non_ascii_characters) {
+            \Config::set('purifier.settings.default.Core.EscapeNonASCIICharacters', false);
+        }
+
+        return $body;
+    }
+
+    /**
+     * Convert a text with line breaks and without HTML tags into paragraphs.
+     * Bodies containing HTML tags are returned as is.
+     */
+    public static function plainTextToHtml($body)
+    {
+        if (!is_string($body) || $body === '') {
+            return $body;
+        }
+
+        // Has no line breaks.
+        if (strpos($body, "\n") === false && strpos($body, "\r") === false) {
+            return $body;
+        }
+
+        // Has HTML tags or comments.
+        if (preg_match('/<\/?[a-z][^>]*>|<!--/i', $body)) {
+            return $body;
+        }
+
+        // Blocks separated by empty lines become paragraphs, single line breaks become <br>.
+        $paragraphs = preg_split('/(?:\R[ \t]*){2,}/', trim($body));
+        if ($paragraphs === false) {
+            return $body;
+        }
+
+        $html = '';
+        foreach ($paragraphs as $paragraph) {
+            $paragraph = trim($paragraph);
+            if ($paragraph === '') {
+                continue;
+            }
+            $html .= '<p>'.nl2br($paragraph).'</p>';
+        }
+
+        return $html !== '' ? $html : $body;
     }
 
     /**
@@ -352,22 +422,31 @@ class Thread extends Model
 
         $body = \Helper::linkify($this->getCleanBody($body));
 
-        // Add target="_blank" to links.
+        // Add target="_blank" to external links
+        // (or to all links if APP_OPEN_LINKS_IN_NEW_TAB is enabled).
         $pattern = '/<a(.*?)?href=[\'"]?[\'"]?(.*?)?>/i';
 
-        $body = preg_replace_callback($pattern, function ($m) {
+        $all_links_new_tab = \Helper::openLinksInNewTab();
+
+        $body = preg_replace_callback($pattern, function ($m) use ($all_links_new_tab) {
             $tpl = array_shift($m);
-            $href = isset($m[1]) ? $m[1] : null;
+            $href = trim(isset($m[1]) ? $m[1] : '');
 
             if (preg_match('/target=[\'"]?(.*?)[\'"]?/i', $tpl)) {
                 return $tpl;
             }
 
-            if (trim($href) && 0 === strpos($href, '#')) {
-                // Anchor links.
+            // Skip anchor link.
+            if ($href && 0 === strpos($href, '#')) {
                 return $tpl;
             }
 
+            // Skip non-external links.
+            if (!$all_links_new_tab && parse_url($href, PHP_URL_HOST) == \Helper::getDomain()) {
+                return $tpl;
+            }
+
+            // Add target.
             return preg_replace_callback('/href=/i', function ($m2) {
                 return sprintf('target="_blank" %s', array_shift($m2));
             }, $tpl);
@@ -385,6 +464,12 @@ class Thread extends Model
     public function getCleanBodyOriginal()
     {
         return $this->getCleanBody($this->body_original);
+    }
+
+    // Get "to" as array.
+    public function getTo($exclude_array = [])
+    {
+        return $this->getToArray($exclude_array);
     }
 
     /**
@@ -420,6 +505,12 @@ class Thread extends Model
         return self::$types[$this->type];
     }
 
+    // Get "Cc" as array.
+    public function getCc($exclude_array = [])
+    {
+        return $this->getCcArray($exclude_array);
+    }
+
     /**
      * Get thread CC recipients.
      *
@@ -433,6 +524,12 @@ class Thread extends Model
     public function getCcString($exclude_array = [])
     {
         return implode(', ', $this->getCcArray($exclude_array));
+    }
+
+    // Get "Bcc" as array.
+    public function getBcc($exclude_array = [])
+    {
+        return $this->getBccArray($exclude_array);
     }
 
     /**
@@ -505,31 +602,13 @@ class Thread extends Model
      */
     public static function statusCodeToName($status)
     {
-        switch ($status) {
-            case self::STATUS_ACTIVE:
-                return __('Active');
-                break;
+        return Conversation::statusCodeToName($status);
+    }
 
-            case self::STATUS_PENDING:
-                return __('Pending');
-                break;
-
-            case self::STATUS_CLOSED:
-                return __('Closed');
-                break;
-
-            case self::STATUS_SPAM:
-                return __('Spam');
-                break;
-
-            case self::STATUS_NOCHANGE:
-                return __('Not changed');
-                break;
-
-            default:
-                return '';
-                break;
-        }
+    // Get normalized status.
+    public function getMainStatus()
+    {
+        return Conversation::toMainStatus($this->status);
     }
 
     /**
@@ -730,6 +809,9 @@ class Thread extends Model
             $did_this = strip_tags($did_this);
         }
 
+        if (!$person) {
+            $person = __('System');
+        }
         if ($person) {
             // This causes double escaping.
             // if ($escape) {
@@ -748,10 +830,13 @@ class Thread extends Model
     {
         // Person
         $person = $this->getActionPerson($conversation_number);
-        $did_this = $this->getActionText($conversation_number, false, false, null, '', $viewed_by_user);
-
         if ($escape) {
             $person = htmlspecialchars($person);
+        }
+
+        $did_this = $this->getActionText($conversation_number, false, false, null, $person, $viewed_by_user);
+
+        if ($escape) {
             $did_this = htmlspecialchars($did_this);
         }
 
@@ -930,7 +1015,7 @@ class Thread extends Model
         $thread = new Thread();
         $thread->conversation_id = $conversation->id;
         $thread->type = $type;
-        $thread->body = $body;
+        $thread->body = (string)$body;
         $thread->status = $conversation->status;
         $thread->state = Thread::STATE_PUBLISHED;
 
@@ -976,6 +1061,9 @@ class Thread extends Model
         }
         if (!empty($data['action_type'])) {
             $thread->action_type = $data['action_type'];
+        }
+        if (!empty($data['action_data'])) {
+            $thread->action_data = $data['action_data'];
         }
         if (!empty($data['meta'])) {
             $thread->setMetas($data['meta']);
@@ -1038,7 +1126,7 @@ class Thread extends Model
         $thread->source_type = Thread::SOURCE_TYPE_API;
         $thread->state = $data['state'] ?? Thread::STATE_PUBLISHED;
         $thread->customer_id = $customer->id ?? $conversation->customer_id ?? null;
-        $thread->body = $data['body'];
+        $thread->body = (string)$data['body'];
         if (!$is_customer) {
             $thread->setTo([$customer->getMainEmail()]);
         }
@@ -1050,7 +1138,10 @@ class Thread extends Model
         $thread->setBcc($bcc);
         $thread->imported = (int)($data['imported'] ?? false);
         if ($thread->imported && !empty($data['created_at'])) {
-            $thread->created_at = self::utcStringToServerDate($data['created_at']);
+            $created_at = \Helper::carbonDateParse($data['created_at'], 'UTC');
+            if ($created_at) {
+                $thread->created_at = $created_at->setTimezone(config('app.timezone'));
+            }
         }
         if ($new) {
             $thread->first = true;
@@ -1125,7 +1216,7 @@ class Thread extends Model
                     $embedded = false,
                     $thread->id,
                     $user_id ?? null,
-                    $data['attachments_upload_mode'] ?? \Helper::UPLOAD_MODE_DEFAULT,
+                    $data['attachments_upload_mode'] ?? \Helper::UPLOAD_MODE_DEFAULT
                 );
 
                 if ($attachment) {
@@ -1175,7 +1266,7 @@ class Thread extends Model
                     }
                     $conversation->status = $data['status'];
                 } else {
-                    if ((int)$conversation->status != Conversation::STATUS_ACTIVE) {
+                    if (!$conversation->isActive()) {
                         $update_folder = true;
                     }
                     // Reply from customer makes conversation active
@@ -1191,7 +1282,7 @@ class Thread extends Model
                     }
                     $conversation->status = $data['status'];
                 } else {
-                    if ((int)$conversation->status != Conversation::STATUS_PENDING) {
+                    if (!$conversation->isPending()) {
                         $update_folder = true;
                     }
                     // Reply from customer makes conversation active
@@ -1211,6 +1302,14 @@ class Thread extends Model
 
             if ($is_customer) {
                 $conversation->customer_email = $customer->getMainEmail();
+
+                // Replies have to be sent to the channel ID the customer has written from.
+                if ($conversation->channel) {
+                    $matched_channel_id = $customer->getCachedChannelId($conversation->channel);
+                    if ((string)$matched_channel_id !== '') {
+                        $conversation->channel_id = $matched_channel_id;
+                    }
+                }
             }
 
             if ($update_folder) {
@@ -1473,8 +1572,49 @@ class Thread extends Model
         if (empty($this->headers)) {
             return '';
         }
-        preg_match("#From:\s*.*[^\s]*\s*<\s*(.*[^\s])\s*>\s*\n#", $this->headers ?? '', $m);
-        return $m[1] ?? '';
+        preg_match("#From:\s*(?:.*?<\s*)?([^\s<>]+)(?:\s*>)?\s*\n#i", $this->headers ?? '', $m);
+        return \Helper::sanitizeEmail($m[1] ?? '');
+    }
+
+    // Used to highlight sender when From is different from Reply-To.
+    public function getFromIfDifferentFromReplyTo($customer = null)
+    {
+        if (empty($this->headers) || !$this->isCustomerMessage() || !$customer) {
+            return '';
+        }
+        preg_match("#Reply\-To:\s*(?:.*?<\s*)?([^\s<>]+)(?:\s*>)?\s*\n#i", $this->headers ?? '', $m);
+
+        $reply_to = \Helper::sanitizeEmail($m[1] ?? '');
+
+        if (!$reply_to) {
+            return '';
+        }
+
+        $from = $this->getFromHeader();
+        if (!$from) {
+            return '';
+        }
+
+        if ($from == $reply_to) {
+            return '';
+        }
+
+        if (!$this->created_by_customer_id) {
+            return '';
+        }
+
+        if ($this->created_by_customer_id != $customer->id) {
+            if (!$this->created_by_customer) {
+                return '';
+            }
+            $customer = $this->created_by_customer;
+        }
+
+        if (!$customer->hasEmail($from)) {
+            return $from;
+        }
+
+        return '';
     }
 
     public function getMailDate()
@@ -1542,10 +1682,17 @@ class Thread extends Model
         return $body;
     }
 
+    // For customer messages: returns Message-ID from headers (if message_id is artificial).
+    // For user threads: hashed 'FS_reply_' prefixed message ID.
     public function getMessageId($mailbox = null)
     {
-        if ($this->isCustomerMessage() && $this->message_id) {
-            return $this->message_id;
+        if ($this->isCustomerMessage()) {
+            $message_id = $this->message_id;
+            if (\MailHelper::isGeneratedMessageId($message_id)) {
+                // Use Message-ID from customer message headers.
+                $message_id = $this->getHeader('Message-Id') ?: $message_id;
+            }
+            return $message_id;
         }
         if ($this->isUserMessage()) {
             if (!$mailbox) {
@@ -1618,5 +1765,14 @@ class Thread extends Model
         return \App\FailedJob::where('queue', 'emails')
             ->where('payload', 'like', '{"displayName":"App\\\\\\\\Jobs\\\\\\\\SendReplyToCustomer"%{i:0;i:'.$this->id.';%')
             ->value('id');
+    }
+
+    // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-qjr9-6v9q-3r72
+    public static function getOpenTrackingHash($thread, $conversation, $mailbox)
+    {
+        // https://github.com/freescout-help-desk/freescout/issues/5431
+        $hash = \Helper::hmacHash($thread->id.$thread->body.$thread->customer_id.$thread->created_at.$conversation->created_at.$mailbox->created_at);
+
+        return substr($hash, 0, 16);
     }
 }

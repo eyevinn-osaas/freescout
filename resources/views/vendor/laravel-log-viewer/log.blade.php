@@ -1,6 +1,6 @@
 @extends('layouts.app')
 
-@section('title', __('Logs'))
+@section('title_full', __('Logs').' - '.__('App Logs'))
 
 @section('sidebar')
     @include('partials/sidebar_menu_toggle')
@@ -30,7 +30,7 @@
     }
 
     #laravel-logs {
-        padding: 0 15px 15px;
+        padding: 0;
     }
     #laravel-logs .sidebar {
         /*font-size: 0.85rem;*/

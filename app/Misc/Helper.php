@@ -7,6 +7,7 @@
 namespace App\Misc;
 
 use Carbon\Carbon;
+use App\Email;
 use App\Option;
 use App\User;
 use App\CustomerChannel;
@@ -47,6 +48,10 @@ class Helper
     const UPLOAD_MODE_DEFAULT = 'default';
     const UPLOAD_MODE_BY_CUSTOMER = 'customer';
 
+    const EXCEPTION_UNSAFE_URL = 10000;
+    const EXCEPTION_NOT_ALLOWED_FILE_EXTENSION = 10001;
+    const EXCEPTION_NOT_ALLOWED_FILE_MIME_TYPE = 10002;
+
     public static $csp_nonce = null;
 
     /**
@@ -60,10 +65,29 @@ class Helper
     public static $datepicker_included = false;
 
     /**
+     * Cache isConsole() result.
+     */
+    public static $is_console = null;
+
+    /**
+     * Memory cache used in non-console and non-background mode.
+     */
+    public static $memory_cache = [];
+
+    /**
+     * Holds last request data.
+     */
+    public static $last_request = [];
+
+    /**
      * Files with such extensions are being renamed on upload.
      */
     public static $restricted_extensions = [
         'php.*',
+        // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-27vp-fpg8-j8wv
+        'pht',
+        'phtm',
+        'phps',
         'sh',
         'pl',
         'phtml',
@@ -76,6 +100,55 @@ class Helper
         'aspx',
         'jsp',
         'config',
+    ];
+
+    /**
+     * Hosts that are restricted blocked by SSRF protection.
+     * Items must be in lowercase.
+     */
+    public static $restricted_ssrf_hosts = [
+        '::1', // IPv6 loopback
+        '0:0:0:0:0:0:0:1', // IPv6 loopback
+        '0000:0000:0000:0000:0000:0000:0000:0001', // IPv6 loopback
+        '::ffff:127.0.0.1', // IPv4-mapped IPv6
+        '169.254.169.254', // AWS/GCP/Azure metadata
+        '::ffff:169.254.169.254', // AWS/GCP/Azure metadata
+        'fd00:ec2::254', // AWS/GCP/Azure metadata
+        '::ffff:a9fe:a9fe', // AWS/GCP/Azure metadata
+        '0000:0000:0000:0000:0000:ffff:a9fe:a9fe', // AWS/GCP/Azure metadata
+        '0x00000000000000000000ffffa9fea9fe', // AWS/GCP/Azure metadata
+        'fd00::/8', // IPv6 ULA
+        '10.0.0.0/8', // RFC1918
+        '172.16.0.0/12', // RFC1918
+        'fd00::/8', // RFC1918
+        '192.168.0.0/16',
+        '0.0.0.0',
+        '127.0.0.0/8', // Loopback addresses
+        '127.0.0.1',
+        'localhost',
+        '100.64.0.0/10', // Carrier-grade NAT
+        '169.254.0.0/16', // link-local
+        '::ffff:0:0/96', // IPv4-mapped IPv6
+        'fc00::/7', // all IPv6 ULA; fd00::/8 covers only half
+        'fe80::/10', // IPv6 link-local
+        '198.18.0.0/15', // benchmarking network
+        '224.0.0.0/4', // multicast
+        '::/128', // reserved
+        '192.0.0.0/29',
+        '192.0.2.0/24',
+        '192.88.99.0/24',
+        '198.51.100.0/24',
+        '203.0.113.0/24',
+        '240.0.0.0/4',
+        // IPv6 transition mechanisms that embed IPv4 addresses.
+        // Prefix-only blocking here is a first line of defense; the
+        // embedded IPv4 address is separately decoded and re-checked
+        // against this same list in isSafeHost() via extractEmbeddedIPv4().
+        // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-v5xm-qw3f-qm98
+        '2002::/16', // 6to4 (RFC 3056)
+        '2001:0000::/32', // Teredo (RFC 4380)
+        '64:ff9b::/96', // NAT64 Well-Known Prefix (RFC 6052)
+        '64:ff9b:1::/48', // NAT64 Local-Use Prefix (RFC 8215)
     ];
 
     /**
@@ -123,6 +196,7 @@ class Helper
         ],
         // No menu item selected
         'customers' => [],
+        'more' => [],
     ];
 
     /**
@@ -188,8 +262,8 @@ class Helper
         'ar-BH' => ['name'          => 'العربية',
                     'name_en'       => 'Arabic (Bahrain)',
         ],
-        'az' => ['name'          => 'Azerbaijani',
-                    'name_en'       => 'Azerbaijani',
+        'az' => ['name'          => 'Azərbaycan',
+                 'name_en'       => 'Azerbaijani',
         ],
         'eu' => ['name'          => 'Euskara',
                  'name_en'       => 'Basque',
@@ -543,8 +617,11 @@ class Helper
         // Remove all kinds of spaces after tags.
         // https://stackoverflow.com/questions/3230623/filter-all-types-of-whitespace-in-php
         // 
+        // Initially this function was used to prepare short previews for conversations.
+        // Now it's not clear why this preg_replace() was needed.
+        // 
         // Keep in mind that preg_replace() may return NULL if "u" flag is used.
-        $text = preg_replace("/^(.*)>[\r\n]*\s+/mu", '$1>', $text ?? '');
+        //$text = preg_replace("/^(.*)>[\r\n]*\s+/mu", '$1>', $text ?? '');
 
         // Remove <script> and <style> blocks.
         $text = preg_replace('#<script(.*?)>(.*?)</script>#is', '', $text ?? '');
@@ -567,6 +644,7 @@ class Helper
         // }
         // $text = urldecode($text);
 
+        // Remove double spaces.
         $text = trim(preg_replace('/[ ]+/', ' ', $text ?? ''));
 
         return $text;
@@ -582,9 +660,7 @@ class Helper
                 continue;
             }
             if (is_array($data[$field])) {
-                foreach ($data[$field] as $sub_field => $sub_data) {
-                    $data[$field][$sub_field] = self::stripTagsFromArray($sub_data);
-                }
+                $data[$field] = self::stripTagsFromArray($data[$field], $fields);
             } else {
                 if ($data[$field] !== null) {
                     $data[$field] = \Helper::stripTags($data[$field]);
@@ -603,7 +679,7 @@ class Helper
         // <script src="/storage/attachment/8/1/1/test.js?id=7&token=c4786c4497db3c6254a0c310623a43c3">
         // <iframe src="/storage/attachment/8/1/1/1.html?id=95&token=3dced8dc80305031b358119f3d156204"></iframe>
         // <object data="/storage/attachment/8/1/1/1.html?id=95&token=3dced8dc80305031b358119f3d156204" type="text/html"></object>
-        $tags = [
+        $unsafe_tags = [
             'script',
             'form',
             'iframe',
@@ -614,50 +690,114 @@ class Helper
             'applet',
             // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-fh99-wr77-pxq3
             'style',
+            // Form controls: when the HTML is loaded into an editor placed inside a form
+            // they become part of the form submission (e.g. hidden bcc[] injection).
+            'input',
+            'select',
+            'textarea',
+            'button',
         ];
         $attrs = 'src|data';
 
-        $tags = array_diff($tags, $allowed_tags);
+        $tags = array_diff($unsafe_tags, $allowed_tags);
 
-        foreach ($tags as $tag) {
-            $html = preg_replace('#<'.$tag.'(.*?)>(.*?)<\s*/\s*'.$tag.'\s*>#is', '', $html ?? '');
+        // Any complete tag may be inserted between the letters of a tag name,
+        // e.g. "<scr<script>ipt>" or "</scr</script>ipt>": when the inner tag is removed
+        // the pieces of the outer one join into a new dangerous tag. So the outer tag
+        // has to be matched (and removed) together with the tags nested into its name.
+        // Possessive quantifiers: a backtracking group here needs one PCRE stack frame per
+        // repetition, and a long run of tags made preg_replace() fail (return null).
+        // A nested tag may hold at most one more level of complete tags: with any "<" allowed,
+        // "<s<a>" counted as one tag and every "<s" rescanned the rest of the text (quadratic
+        // time on large bodies). One level covers "<scr<scr<script>ipt>ipt>".
+        $nested = '(?:<(?:[^<>]++|<[^<>]*+>)*+>)*+';
 
-            // Remove unclosed restricted tags.
-            $html = preg_replace('#<'.$tag.'(.*?)>#is', '', $html ?? '');
+        // If any regex fails (backtrack or JIT stack limit on very large input) the HTML
+        // has not been sanitized, so it is returned escaped instead of as it is.
+        $original_html = (string)$html;
+        $failed = false;
+
+        // Repeat the whole pass until nothing changes: removing one tag can join the pieces
+        // of another tag that was already processed, e.g. "<sty<input>le>" or "<inp<button>ut>".
+        do {
+            $html_before_pass = $html;
+            foreach ($tags as $tag) {
+                // Tag name with optional tags nested between its letters.
+                $tag_name = implode($nested, str_split($tag));
+
+                // https://github.com/freescout-help-desk/freescout/issues/5424
+                //$html = preg_replace('#<'.$tag.'(.*?)>(.*?)<\s*/\s*'.$tag.'\s*>#is', '', $html ?? '');
+                $new = preg_replace('#<'.$tag_name.'\b[^>]*+>(.*?)<\s*/\s*'.$tag_name.'\s*>#is', '', $html ?? '');
+                if ($new === null) {
+                    $failed = true;
+                    break 2;
+                }
+                $html = $new;
+
+                // Remove unclosed restricted tags.
+                // And keep removing the tag until it's not found anymore.
+                // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-jpq8-j69f-mj98
+                //$html = preg_replace('#<'.$tag.'(.*?)>#is', '', $html ?? '');
+                do {
+                    $found = false;
+                    $new = preg_replace('#<'.$tag_name.'\b[^>]*+>#is', '', $html ?? '');
+                    if ($new === null) {
+                        $failed = true;
+                        break 3;
+                    }
+                    if ($new != $html) {
+                        $found = true;
+                    }
+                    $html = $new;
+                } while ($found);
+
+                // A restricted tag left open at the very end, e.g. '<iframe src="..."'. Once the
+                // text is printed in a template the tag would be closed by the markup that follows.
+                $new = preg_replace('#<'.$tag_name.'\b[^>]*+$#is', '', $html ?? '');
+                if ($new === null) {
+                    $failed = true;
+                    break 2;
+                }
+                $html = $new;
+            }
+        } while ($html !== $html_before_pass);
+
+        if ($failed) {
+            return htmlspecialchars($original_html);
         }
 
-        // If some tag is allowed make sure that it does not point to the file on the current server.
-        if (!empty($allowed_tags)) {
-            foreach ($allowed_tags as $tag) {
-                // Skip some tags.
-                if (in_array($tag, ['iframe'])) {
-                    continue;
-                }
-                $html = preg_replace_callback('#<'.$tag.'(.*?)>#is', 
-                    function ($matches) use ($attrs) {
-                        preg_match("/(src|data)\s*=\s*['\"]([^'\"]+)['\"]/i", $matches[1], $attr_match);
-                        if (!empty($attr_match[2])) {
-                            $url = trim($attr_match[2]);
-                            $parts = parse_url($url);
+        // Make sure that attributes do not point to the file on the current server.
+        foreach ($unsafe_tags as $tag) {
+            // Skip some tags.
+            if (in_array($tag, ['iframe'])) {
+                continue;
+            }
+            $html = preg_replace_callback('#<'.$tag.'(.*?)>#is', 
+                function ($matches) use ($attrs) {
+                    preg_match("/(src|data)\s*=\s*['\"]([^'\"]+)['\"]/i", $matches[1], $attr_match);
+                    if (!empty($attr_match[2])) {
+                        $url = trim($attr_match[2]);
+                        $parts = parse_url($url);
 
-                            // Remove tag.
-                            if (!preg_match("#^(https?:)?//#i", $url)
-                                || empty($parts['host'])
-                                || (strtolower($parts['host']) == strtolower(self::getDomain()))
-                                || preg_match("#/storage/attachment/.*token#", $parts['host'])
-                                || preg_match("#/storage/uploads/.*\.#", $parts['host'])
-                            ) {
-                                return '';
-                            }
+                        // Remove tag.
+                        if (!preg_match("#^(https?:)?//#i", $url)
+                            || empty($parts['host'])
+                            || (strtolower($parts['host']) == strtolower(self::getDomain()))
+                            || preg_match("#/storage/attachment/.*token#", $parts['host'])
+                            || preg_match("#/storage/uploads/.*\.#", $parts['host'])
+                        ) {
+                            return '';
                         }
+                    }
 
-                        return $matches[0];
-                    },
-                    $html
-                );
+                    return $matches[0];
+                },
+                $html
+            );
+            if ($html === null) {
+                return htmlspecialchars($original_html);
             }
         }
-        
 
         return $html;
     }
@@ -671,6 +811,8 @@ class Helper
             '</div>' => ' </div>',
             '</p>' => ' </p>'
         ]);
+        // Replace <br> with spaces.
+        $text = preg_replace('/<br\s*\/?>/i', ' ', $text);
 
         $text = self::stripTags($text);
 
@@ -764,6 +906,17 @@ class Helper
             imagefill($src, 0, 0, $kek);
         } elseif (preg_match('/bmp/i', $mime_type)) {
             $src = imagecreatefrombmp($file);
+        } elseif (preg_match('/avif/i', $mime_type)) {
+            // AVIF decoding requires GD support (PHP 8.1+).
+            if (!function_exists('imagecreatefromavif')) {
+                return false;
+            }
+            $src = imagecreatefromavif($file);
+        } elseif (preg_match('/webp/i', $mime_type)) {
+            if (!function_exists('imagecreatefromwebp')) {
+                return false;
+            }
+            $src = imagecreatefromwebp($file);
         } else {
             $src = imagecreatefromjpeg($file);
         }
@@ -839,7 +992,18 @@ class Helper
         if (!$source || !$file_name) {
             return false;
         }
-        $files = glob($source);
+        $files = glob($source) ?: [];
+
+        // glob('dir/*') skips files and folders which names start with a dot,
+        // so they are added separately (excluding "." and "..").
+        if (basename($source) === '*') {
+            $dir = dirname($source).DIRECTORY_SEPARATOR;
+            $files = array_merge(
+                $files,
+                glob($dir.'.[!.]*') ?: [],
+                glob($dir.'..?*') ?: []
+            );
+        }
 
         if (!$storage_file_path) {
             $storage_file_path = 'zipper'.DIRECTORY_SEPARATOR.$file_name;
@@ -860,14 +1024,15 @@ class Helper
         return $dest_path;
     }
 
+    // Preserved for backward compatibility only.
     public static function getPrivateStorage()
     {
-        return \Storage::disk('private');
+        return \Storage::disk('local_app');
     }
 
     public static function getPublicStorage()
     {
-        return \Storage::disk('public');
+        return \Storage::disk('local');
     }
 
     public static function formatException($e)
@@ -901,19 +1066,41 @@ class Helper
     /**
      * Download remote file and save as file.
      */
-    public static function downloadRemoteFile($url, $destinationFilePath)
+    public static function downloadRemoteFile($url, $file_path)
     {
-        $client = new \GuzzleHttp\Client();
+        // getRemoteFileContents() sanitizes remote URL.
+        $contents = self::getRemoteFileContents($url);
 
-        try {
-            $client->request('GET', $url, \Helper::setGuzzleDefaultOptions([
-                'sink' => $destinationFilePath,
-                'timeout' => 300, // seconds
-                'connect_timeout' => 7,
-            ]));
-        } catch (\Exception $e) {
-            self::logException($e);
+        if (!$contents) {
+            \Log::error('Error downloading a remote file ('.$url.'): empty response');
+            return false;
         }
+
+        if (self::isAbasolutePath($file_path)) {
+            // Absolute path.
+            \File::put($file_path, $contents);
+        } else {
+            // Relative path: store in "storage".
+            \Storage::put($file_path, $contents);
+        }
+
+        return true;
+    }
+
+   /**
+     * symfony/filesystem package is not installed,
+     * so the logic of Symfony\Component\Filesystem\Filesystem::isAbsolutePath() is used here.
+     */
+    public static function isAbasolutePath($path)
+    {
+        $path = (string)$path;
+
+        return strspn($path, '/\\', 0, 1)
+            || (strlen($path) > 3 && ctype_alpha($path[0])
+                && ':' === $path[1]
+                && strspn($path, '/\\', 2, 1)
+            )
+            || null !== parse_url($path, PHP_URL_SCHEME);
     }
 
     /**
@@ -962,13 +1149,9 @@ class Helper
     }
 
     /**
-     * Safely decrypt.
-     *
-     * @param [type] $e [description]
-     *
-     * @return [type] [description]
+     * Decrypt value with or without a password.
      */
-    public static function decrypt($value, $password = null, $force_unserialize = false)
+    public static function decrypt($value, $password = null, $force_unserialize = false, $return_value_on_error = false)
     {
         $decrypted_value = $value;
 
@@ -996,11 +1179,26 @@ class Helper
             if (preg_match("#^[idsa]:#", $decrypted_value) || $force_unserialize) {
                 $decrypted_value = unserialize($decrypted_value, ['allowed_classes' => false]);
             }
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
+            // Throwable is needed as on PHP 8 a non-string value (for example, an array
+            // from a request parameter) causes TypeError, which is not an Exception.
             //self::logException($e);
+            if ($return_value_on_error) {
+                return $value;
+            } else {
+                return '';
+            }
         }
 
         return $decrypted_value;
+    }
+
+    /**
+     * This version of decrypt() returns original value if decryption error occurs.
+     */
+    public static function decryptSoft($value, $password = null)
+    {
+        return self::decrypt($value, $password, $force_unserialize = false, $return_value_on_error = true);
     }
 
     /**
@@ -1124,30 +1322,33 @@ class Helper
 
         $value = preg_replace("#[\r\n\t]#", '', $value);
 
-        if (strstr($value, '"')) {
-            // Escape quotes.
-            $value = '"'.str_replace('"', '\"', $value).'"';
-        } elseif (!preg_match('/^[a-zA-Z0-9_]+$/', $value) && $value !== '') {
-            // Add quotes.
-            $value = '"'.$value.'"';
+        if ($value !== '' && !preg_match('/^[a-zA-Z0-9_]+$/', $value)) {
+            // Add quotes and escape backslashes, quotes and "${" (so that the value
+            // is not treated as a nested variable when .env file is loaded).
+            $value = '"'.str_replace(['\\', '"', '${'], ['\\\\', '\\"', '\\${'], $value).'"';
         }
 
         $old_value = '';
+        $old_offset = 0;
         // Match the given key at the beginning of a line
-        preg_match("/^{$key}=[^\r\n]*/m", $contents, $matches);
+        preg_match("/^{$key}=[^\r\n]*/m", $contents, $matches, PREG_OFFSET_CAPTURE);
         if (count($matches)) {
-            $old_value = substr($matches[0], strlen($key) + 1);
+            $old_value = (string)substr($matches[0][0], strlen($key) + 1);
+            $old_offset = $matches[0][1];
         }
 
-        if ($old_value) {
+        if ($old_value !== '') {
             // Replace.
-            $contents = str_replace("{$key}={$old_value}", "{$key}={$value}", $contents);
+            // Only at the beginning of a line, otherwise OTHER_{$key}= would be replaced too.
+            // The old value is not used in a regular expression as a large value
+            // makes PCRE fail: "regular expression is too large".
+            $contents = substr_replace($contents, "{$key}={$value}", $old_offset, strlen($key) + 1 + strlen($old_value));
         } else {
             // Add or empty value
-            preg_match("/^{$key}=[\r\n]/m", $contents, $matches);
+            preg_match("/^{$key}=[\r\n]/m", $contents, $matches, PREG_OFFSET_CAPTURE);
             if (count($matches)) {
                 // Replace empty value
-                $contents = str_replace("{$key}=", "{$key}={$value}", $contents);
+                $contents = substr_replace($contents, "{$key}={$value}", $matches[0][1], strlen($key) + 1);
             } else {
                 // Add.
                 $contents = $contents."\n{$key}={$value}\n";
@@ -1191,6 +1392,11 @@ class Helper
         return $app_locales;
     }
 
+    public static function getAppLocale()
+    {
+        return config('app.locale');
+    }
+
     /**
      *  app()->setLocale() in Localize middleware also changes config('app.locale'),
      *  so we are keeping real app locale in real_locale parameter.
@@ -1223,6 +1429,8 @@ class Helper
      */
     public static function htmlToText($text, $embed_images = false, $options = ['width' => 0])
     {
+        $text = (string)$text;
+
         // Process blockquotes.
         $text = str_ireplace('<blockquote>', '<div>', $text);
         $text = str_ireplace('</blockquote>', '</div>', $text);
@@ -1433,7 +1641,7 @@ class Helper
     public static function decodeUnicode($str)
     {
         $str = preg_replace_callback('/\\\\u([0-9a-fA-F]{4})/', function ($match) {
-            return mb_convert_encoding(pack('H*', $match[1]), 'UTF-8', 'UCS-2BE');
+            return \Helper::mbConvertEncoding(pack('H*', $match[1]), 'UTF-8', 'UCS-2BE');
         }, $str);
 
         return $str;
@@ -1503,7 +1711,27 @@ class Helper
      */
     public static function utf8Encode($string)
     {
-        return mb_convert_encoding($string, 'UTF-8', 'UTF-8');
+        return \Helper::mbConvertEncoding($string, 'UTF-8', 'UTF-8');
+    }
+
+    /**
+     * Safe wrapper for mb_convert_encoding(). The native mb_convert_encoding() function
+     * throws ValueError on invalid encoding names (PHP 8+).
+     * This wrapper catches any \Throwable and returns the original string instead.
+     * https://github.com/freescout-help-desk/freescout/issues/5775
+     */
+    public static function mbConvertEncoding($string, $to_encoding, $from_encoding = null)
+    {
+        // We don't check if mb_convert_encoding() function exists
+        // as php-mbstring excension is required in FreeScout.
+        try {
+            if ($from_encoding === null) {
+                return mb_convert_encoding($string, $to_encoding);
+            }
+            return mb_convert_encoding($string, $to_encoding, $from_encoding);
+        } catch (\Throwable $e) {
+            return $string;
+        }
     }
 
     /**
@@ -1511,7 +1739,29 @@ class Helper
      */
     public static function checkPort($host, $port)
     {
-        $connection = @fsockopen($host, $port);
+        // Sanitize host and get its IP.
+        // The host is not going to be requested via HTTP, so there is no need
+        // to follow redirects (port 443 is often closed on SMTP/IMAP hosts and
+        // the check would hang until the connection timeout).
+        self::sanitizeRemoteHost($host, $throw_exception = true);
+
+        // Connect to the address that was actually validated above, not to
+        // the original hostname (which fsockopen() would otherwise resolve
+        // again on its own, at a different point in time).
+        $ips = array_first(self::$last_request['ips'] ?? []);
+
+        $host = array_first($ips);
+        if (!$host) {
+            // Could not determine host IP.
+            return false;
+        }
+
+        // fsockopen() requires IPv6 literals to be wrapped in brackets.
+        if (strpos($host, ':') !== false && strpos($host, '[') === false) {
+            $host = '['.$host.']';
+        }
+
+        $connection = @fsockopen($host, $port, $errno, $errstr, (int)config('app.curl_connect_timeout'));
         if (is_resource($connection)) {
             fclose($connection);
             return true;
@@ -1520,10 +1770,30 @@ class Helper
         }
     }
 
+    /**
+     * Check a host which is not going to be requested via HTTP (SMTP/IMAP server, etc.).
+     * Resolves the host and checks all its IPs against SSRF restrictions.
+     * Redirects are not followed by default: they make sense only for hosts
+     * which are going to be requested via HTTP, and requests to port 443 of
+     * a mail server may hang until the connection timeout.
+     *
+     * The protocol is added if the host has none. Other callers of
+     * sanitizeRemoteUrl() must still pass a full URL, as the protocol check
+     * there is used to reject non-HTTP URLs.
+     */
+    public static function sanitizeRemoteHost($host, $throw_exception = false, $follow_redirects = false)
+    {
+        if (!preg_match("#^https?://#", $host)) {
+            $host = 'https://'.$host;
+        }
+
+        return self::sanitizeRemoteUrl($host, $throw_exception, $follow_redirects);
+    }
+
     public static function purifyHtml($html)
     {
         if (!$html) {
-            return $html;
+            return $html ?? '';
         }
 
         $html = \Purifier::clean($html);
@@ -1534,7 +1804,7 @@ class Helper
         // https://stackoverflow.com/questions/3230623/filter-all-types-of-whitespace-in-php
         //$html = preg_replace("/^(.*)>[\r\n]*\s+/mu", '$1>', $html);
 
-        return $html;
+        return $html ?? '';
     }
 
     /**
@@ -1589,7 +1859,13 @@ class Helper
                     //$value = preg_replace_callback('%(\b(([\w-]+)://?|www[.])[^\s()<>]+(?:\([\w\d]+\)|([^[:punct:]\s]|/)))%s', function ($match) use ($protocol, &$links, $attr) { 
                     // https://github.com/freescout-helpdesk/freescout/issues/3402
                     $nbsp = html_entity_decode('&nbsp;');
-                    $value = preg_replace_callback('%([>\r\n\s:;\( '.$nbsp.']|^)((([\w-]+)://?|www[.])[^\s()<>]+(?:\([\w\d]+\)|([^[:punct:]\s]|/)))%s', function ($match) use ($protocol, &$links, $attr) { 
+                    // Use a tempered greedy token (?:(?!&(?:gt|lt);)[^\s()<>])+ so the URL
+                    // body stops before an HTML angle-bracket entity (&gt; / &lt;) that
+                    // purifyHtml() introduces for a literal > or < at the end of a plain-text
+                    // URL. The original [^\s()<>]+ treats &, g, t, ; as ordinary URL characters
+                    // (only the literal > is excluded), so &gt; ended up in the href (issue #5423).
+                    // $value = preg_replace_callback('%([>\r\n\s:;\( '.$nbsp.']|^)((([\w-]+)://?|www[.])(?:(?!&(?:gt|lt);)[^\s()<>])+(?:\([\w\d]+\)|([^[:punct:]\s]|/)))%s', function ($match) use ($protocol, &$links, $attr) {
+                    $value = preg_replace_callback('%([>\r\n\s:;\( '.$nbsp.']|^)((([\w-]+)://?|www[.])(?:(?!&(?:gt|lt);)[^\s()<>])+(?:\([\w\d]+\)|([^[:punct:]\s]|/)))%s', function ($match) use ($protocol, &$links, $attr) {
                         if ($match[4]) {
                             $protocol = $match[4];
                         }
@@ -1651,12 +1927,95 @@ class Helper
         return (int)$request->cookie('in_app');
     }
 
+    public static function isAndroid($request = null)
+    {
+        if (!$request) {
+            $request = app('request');
+        }
+        return stripos($request->server('HTTP_USER_AGENT') ?? '', 'Android') !== false;
+    }
+
     /**
-     * Get identifier for queue:work
+     * Customers list view mode: cards (default) or table.
+     * The cookie is set from JS (see setCustomersView() in main.js).
+     */
+    public static function getCustomersView($request = null)
+    {
+        if (!$request) {
+            $request = app('request');
+        }
+        return $request->cookie('customers_view') == 'table' ? 'table' : 'cards';
+    }
+
+    /**
+     * Get identifier for queue:work and fetch-emails processes.
+     * Installation path is added to the identifier to distinguish processes of different
+     * installations having the same APP_KEY (for example, production and staging on the same server).
      */
     public static function getWorkerIdentifier($salt = '')
     {
-        return md5((config('app.key') ?? '').$salt);
+        return md5((config('app.key') ?? '').base_path().$salt);
+    }
+
+    /**
+     * Get lines of the process list containing the specified string.
+     * Lines have one of the formats: "user pid command" or "pid user time command".
+     *
+     * No shell operators (||, |, 2>/dev/null) are used as some servers do not support them:
+     * the list is read from /proc (Linux) or from the first working `ps` variant,
+     * and the search is done in PHP.
+     *
+     * Returns false if the list of processes could not be obtained.
+     */
+    public static function getProcessLines($search = '')
+    {
+        $lines = null;
+
+        // 1. Linux: /proc does not need shell_exec() or the ps binary,
+        // and works with systemd ProcSubset=pid.
+        // Warnings are suppressed as open_basedir may block access to /proc.
+        $dirs = @scandir('/proc');
+        if (is_array($dirs)) {
+            $proc_lines = [];
+            foreach ($dirs as $dir) {
+                if (!ctype_digit((string)$dir)) {
+                    continue;
+                }
+                $cmdline = @file_get_contents('/proc/'.$dir.'/cmdline');
+                if ($cmdline === false || $cmdline === '') {
+                    continue;
+                }
+                $proc_lines[] = 'proc '.$dir.' '.trim(str_replace("\0", ' ', $cmdline));
+            }
+            if ($proc_lines) {
+                $lines = $proc_lines;
+            }
+        }
+
+        // 2. ps: try the variants one after another, the first one giving output is used.
+        // The first variant avoids memory statistics, which are unavailable with systemd ProcSubset=pid.
+        if ($lines === null) {
+            foreach (['ps -eww -o user,pid,args', 'ps auxww', 'ps aux'] as $ps_command) {
+                $output = \Helper::shellExec($ps_command);
+                if ($output !== false && trim($output) !== '') {
+                    $lines = preg_split("/[\r\n]+/", $output);
+                    break;
+                }
+            }
+        }
+
+        if ($lines === null) {
+            return false;
+        }
+
+        $result = [];
+        foreach ($lines as $line) {
+            if ($search === '' || strpos($line, $search) !== false) {
+                $result[] = $line;
+            }
+        }
+
+        return $result;
     }
 
     /**
@@ -1671,7 +2030,10 @@ class Helper
         $pids = [];
 
         try {
-            $processes = preg_split("/[\r\n]/", \Helper::shellExec("ps aux | grep '".$search."'"));
+            $processes = \Helper::getProcessLines($search);
+            if (!is_array($processes)) {
+                $processes = [];
+            }
             foreach ($processes as $process) {
                 $process = trim($process);
                 preg_match("/^[\S]+\s+([\d]+)\s+/", $process, $m);
@@ -1690,41 +2052,60 @@ class Helper
         return $pids;
     }
 
+    /**
+     * Upload file into /storage/app/public/uploads.
+     */
     public static function uploadFile($file, $allowed_exts = [], $allowed_mimes = [])
     {
         $ext = strtolower($file->getClientOriginalExtension());
 
-        if ($allowed_exts) {
-            if (!in_array($ext, $allowed_exts)) {
-                throw new \Exception(__('Unsupported file type'), 1);
-            }
+        if (empty($allowed_exts)) {
+            $allowed_exts = config('app.allowed_extensions');
         }
+
+        /*if ($allowed_exts) {
+            if (!in_array($ext, $allowed_exts)) {
+                throw new \Exception(__('Unsupported file type').' (.env » APP_ALLOWED_EXTENSIONS="...")', self::EXCEPTION_NOT_ALLOWED_FILE_EXTENSION);
+            }
+        }*/
 
         $mime_type = $file->getMimeType();
 
         if ($allowed_mimes) {
             if (!in_array($mime_type, $allowed_mimes)) {
-                throw new \Exception(__('Unsupported file type'), 1);
+                throw new \Exception(__('Unsupported file type'), self::EXCEPTION_NOT_ALLOWED_FILE_MIME_TYPE);
             }
         }
         $file_name = \Str::random(25).'.'.$ext;
 
-        $file_name = \Helper::sanitizeUploadedFileName($file_name, $file, null, $mime_type);
+        $file_name = \Helper::sanitizeUploadedFileName($file_name, $file, null, $mime_type, self::UPLOAD_MODE_DEFAULT, $allowed_exts);
 
         $file->storeAs('uploads', $file_name);
 
-        self::sanitizeUploadedFileData('uploads'.DIRECTORY_SEPARATOR.$file_name, self::getPublicStorage());
+        self::sanitizeUploadedFileData('uploads'.DIRECTORY_SEPARATOR.$file_name);
 
         return self::uploadedFilePath($file_name);
     }
 
-    public static function sanitizeUploadedFileData($file_path, $storage, $content = null)
+    /**
+     * Sanitize SVG images.
+     * 
+     * @param string      $file_path Path to the file on the disk.
+     * @param string|null $content   File content (if already known).
+     * @param string|null $disk      Name of the disk the file is stored on.
+     *                               Default disk is used if not specified.
+     *                               Attachments are stored on a different disk
+     *                               than the default one (see Attachment::getDiskName()).
+     */
+    public static function sanitizeUploadedFileData($file_path, $content = null, $disk = null)
     {
+        $storage = $disk ? Storage::disk($disk) : Storage::disk();
+
         // Remove <script>, href="", iframe, etc from SVG files.
         // Any image can be interpreted as SVG by browser,
         // so checking extension is not enough.
         if ($storage->exists($file_path)
-            && ($storage->mimeType($file_path) == 'image/svg+xml' 
+            && ($storage->mimeType($file_path) == 'image/svg+xml'
                 || strtolower(pathinfo($file_path, PATHINFO_EXTENSION)) == 'svg')
         ) {
             if (!$content) {
@@ -1737,6 +2118,7 @@ class Helper
 
                 $svg_sanitizer = new \enshrined\svgSanitize\Sanitizer();
                 $clean_content = $svg_sanitizer->sanitize($content);
+                // If XML parsing fails, remove <script> tags. Other attributes will be protected by CSP.
                 if (!$clean_content)  {
                     $clean_content = preg_replace('#<script(.*?)>(.*?)</script>#is', '', $content);
                 }
@@ -1789,6 +2171,13 @@ class Helper
         \Session::flash('flashes_floating', $flashes);
     }
 
+    // Show floating flash message.
+    // Type: success, warning, error
+    public static function floatingFlash($text, $type = 'success')
+    {
+        \Session::flash('flash_'.$type.'_floating', $text);
+    }
+
     public static function isMySql()
     {
         return \DB::connection()->getPDO()->getAttribute(\PDO::ATTR_DRIVER_NAME) == 'mysql';
@@ -1799,9 +2188,20 @@ class Helper
         return \DB::connection()->getPDO()->getAttribute(\PDO::ATTR_DRIVER_NAME) == 'pgsql';
     }
 
+    // Case insensitive LIKE for MySQL/MariaDB and PostgreSQL.
     public static function sqlLikeOperator()
     {
         return self::isPgSql() ? 'ilike' : 'like';
+    }
+
+    // Escape special characters for a LIKE query.
+    public static function sqlEscapeLike($value, $char = '\\')
+    {
+        return str_replace(
+            [$char, '%', '_'],
+            [$char.$char, $char.'%', $char.'_'],
+            $value
+        );
     }
 
     // PostgreSQL truncates string if it contains \u0000 symbol starting from this symbol.
@@ -1826,9 +2226,46 @@ class Helper
         // return number_format($size)." bytes";
     }
 
+    /**
+     * Max size of an uploaded file in bytes: the smaller of upload_max_filesize
+     * and post_max_size. Zero or negative values mean no limit, 0 is returned
+     * if there is no limit.
+     */
+    public static function getMaxUploadSize()
+    {
+        $result = 0;
+
+        foreach (['upload_max_filesize', 'post_max_size'] as $option) {
+            $value = trim((string)ini_get($option));
+            $size = (int)$value;
+
+            switch (strtolower(substr($value, -1))) {
+                case 'g':
+                    $size *= 1024;
+                    // no break
+                case 'm':
+                    $size *= 1024;
+                    // no break
+                case 'k':
+                    $size *= 1024;
+            }
+
+            if ($size > 0 && (!$result || $size < $result)) {
+                $result = $size;
+            }
+        }
+
+        return $result;
+    }
+
     public static function isPrint()
     {
         return (bool)app('request')->input('print');
+    }
+
+    public static function isConvListVisible()
+    {
+        return (int)request()->cookie('conv_col');
     }
 
     public static function isDev()
@@ -1861,10 +2298,7 @@ class Helper
     public static function downloadRemoteFileAsTmp($uri, $follow_redirects = true)
     {
         try {
-            // Sanitize URL first.
-            if (!self::sanitizeRemoteUrl($uri)) {
-                throw new \Exception('URL points to the local host', 1);
-            }
+            // getRemoteFileContents() sanitizes remote URL.
             $contents = self::getRemoteFileContents($uri, $follow_redirects);
 
             if (!$contents) {
@@ -1891,17 +2325,29 @@ class Helper
     {
         try {
             // Sanitize URL first.
-            if (!self::sanitizeRemoteUrl($url)) {
-                throw new \Exception('URL points to the local host', 1);
+            $url = self::sanitizeRemoteUrl($url);
+            if (!$url) {
+                throw new \Exception('[Helper::getRemoteFileContents()] URL points to the local host', 1);
             }
 
-            $headers = get_headers($url);
-
+            // Quick check for response code 200 or redirect.
+            // 
+            // This check has been disabled as it may cause extra issues as it does not use Helper::setCurlDefaultOptions().
+            // And get_headers() uses GET, so it may also retrieve the whole remote content and return only headers. 
+            // And we can't make it use HEAD as remote server may not support this method.
+            /*
+            $headers = [];
+            try {
+                $headers = get_headers($url);
+            } catch (\Exception $e) {
+                // Do nothing.
+            }
             // 307 - Temporary Redirect.
-            if (!preg_match("/(200|301|302|307)/", $headers[0])) {
+            if ($headers && !empty($headers[0]) && !preg_match("/(200|301|302|307)/", $headers[0])) {
                 throw new \Exception('HTTP Status Code: '.$headers[0], 1);
-                //return false;
-            }
+            }*/
+
+            // Get contents.
 
             $ch = curl_init();
             curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
@@ -1912,7 +2358,9 @@ class Helper
             curl_setopt($ch, CURLOPT_URL, $url);
             \Helper::setCurlDefaultOptions($ch);
             curl_setopt($ch, CURLOPT_TIMEOUT, 180);
-            $contents = curl_exec($ch);
+
+            //$contents = curl_exec($ch);
+            $contents = self::curlExec($url, $ch);
 
             $curl_errno = curl_errno($ch);
 
@@ -1920,17 +2368,15 @@ class Helper
                 throw new \Exception('Curl Error Number: '.$curl_errno, 1);
             }
 
+            $https_status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            if (PHP_VERSION_ID < 80000) {
+                \curl_close($ch);
+            }
+
             if ($contents == '') {
-                $https_status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                if (PHP_VERSION_ID < 80000) {
-                    \curl_close($ch);
-                }
                 throw new \Exception('Empty Response. Curl Error Number: '.$curl_errno.'. Response Status Code: '.$https_status, 1);
-                //return false;
-            } else {
-                if (PHP_VERSION_ID < 80000) {
-                    \curl_close($ch);
-                }
+            } elseif ($https_status != 200) {
+                throw new \Exception('Curl HTTP Code: '.$https_status, 1);
             }
 
             return $contents;
@@ -1943,29 +2389,65 @@ class Helper
         }
     }
 
-    public static function sanitizeRemoteUrl($url, $throw_exception = false, $follow_redirects = true)
+    public static function sanitizeRemoteUrl($url, $throw_exception = false, $follow_redirects = true, $ch = null)
     {
-        if (!self::checkUrlIpAndHost($url, $throw_exception)) {
+        self::$last_request = [
+            'ips' => [],
+            'response' => '',
+            'last_url' => '',
+        ];
+
+        if (!self::checkUrlHost($url, $throw_exception)) {
             return '';
         }
 
-        // Follow redirects and check final IP/host.
+        // Follow redirects and check all IPs/hosts.
         if ($follow_redirects) {
-            $last_redirected_url = self::curlGetLastRedirectedUrl($url);
-
-            if ($last_redirected_url != $url) {
-                if (!self::checkUrlIpAndHost($last_redirected_url, $throw_exception)) {
-                    return '';
+            for ($i = 0; $i < 20; $i++) { 
+                $redirected_url = self::curlGetNextRedirect($url, false, $ch);
+                if ($redirected_url == $url || !$redirected_url) {
+                    break;
                 }
+
+                if ($redirected_url != $url) {
+                    if (!self::checkUrlHost($redirected_url, $throw_exception)) {
+                        return '';
+                    }
+                }
+                $url = $redirected_url;
             }
         }
-
         return $url;
     }
 
-    public static function checkUrlIpAndHost($url, $throw_exception = false)
+    // Safe curl exec checking hosts and IPs against SSRF.
+    public static function curlExec($url, $ch, $throw_exception = false)
     {
-        $parts = parse_url($url ?? '');
+        // Sanitize URL and get response.
+        $last_url = self::sanitizeRemoteUrl($url, $throw_exception, $follow_redirects = true, $ch);
+
+        self::$last_request['last_url'] = $last_url;
+
+        $response = self::$last_request['response'] ?? '';
+
+        // Clean memory.
+        unset(self::$last_request['response']);
+
+        return $response;
+    }
+
+    /**
+     * If URL contains IPv6 and port the IPv6 address MUST be in brackets.
+     * If there is no port specified the function will be able to digest the URL.
+     * Accepts only canonical IPs (inputs like 127.1 or 2130706433 are rejected).
+     * 
+     * Returns URL if host can not be extracted.
+     */
+    public static function checkUrlHost($url, $throw_exception = false)
+    {
+        $url = self::normalizeIPv6InUrl($url ?? '');
+
+        $parts = parse_url($url);
 
         // Sanitize protocol to avoid access to local files.
         if (empty($parts['scheme']) || !in_array($parts['scheme'], ['http', 'https'])) {
@@ -1981,23 +2463,11 @@ class Helper
         $host_white_list = explode(',', $host_white_list_str);
 
         // Sanitize host name.
-        $parts['host'] = mb_strtolower($parts['host']);
+        $host = mb_strtolower($parts['host'] ?? '');
         $hostname = gethostname();
         $host_ip = gethostbyname($hostname);
 
-        // Can also include IP masks.
         $restricted_hosts = [
-            '::1', // IPv6 loopback
-            '::ffff:127.0.0.1', // IPv4-mapped IPv6
-            '169.254.169.254', // AWS/GCP/Azure metadata
-            'fd00::/8', // IPv6 ULA
-            '10.0.0.0/8', // RFC1918
-            '172.16.0.0/12', // RFC1918
-            'fd00::/8', // RFC1918
-            '192.168.0.0/16',
-            '0.0.0.0',
-            '127.0.0.1',
-            'localhost',
             $hostname,
             $host_ip,
             mb_strtolower(self::getDomain()),
@@ -2005,50 +2475,198 @@ class Helper
             $_SERVER['LOCAL_ADDR'] ?? '',
         ];
 
-        if (!in_array($parts['host'], $host_white_list) && !self::checkIpByMask($parts['host'], $host_white_list)) {
-            if (in_array($parts['host'], $restricted_hosts) || self::checkIpByMask($parts['host'], $restricted_hosts)) {
+        $restricted_hosts = array_merge($restricted_hosts, self::$restricted_ssrf_hosts);
+
+        // IPv6 URLs look like http://[::1].
+        // Remove square brackets from hosts (for IPv6 addresses).
+        $host = str_replace(['[', ']'], '', $host);
+
+        // Host could not be determined.
+        if (!$host) {
+            return $url;
+        }
+
+        $hosts_to_check = [$host];
+
+        // If this is hexadecimal representation of the IP address.
+        $host_hex_to_ip = self::hexToIp($host);
+        if ($host_hex_to_ip && $host_hex_to_ip != $host) {
+            $hosts_to_check[] = $host_hex_to_ip;
+        }
+
+        self::$last_request['ips'][$host] = [];
+
+        // Check only if host name is passed in URL.
+        if (!self::isValidIp($host)) {
+
+            // Sanitize host IP address.
+            $remote_host_ip = gethostbyname($host);
+            if ($remote_host_ip && !in_array($remote_host_ip, $hosts_to_check)) {
+                $hosts_to_check[] = $remote_host_ip;
+                // Remember IP.
+                if (!in_array($remote_host_ip, self::$last_request['ips'])) {
+                    self::$last_request['ips'][$host][] = $remote_host_ip;
+                }
+            }
+
+            // Resolve DNS records.
+            $dns_records = [];
+            try {
+                $dns_records = dns_get_record($host, DNS_A | DNS_AAAA);
+            } catch (\Exception $e) {
+                // Do nothing.
+            }
+            if ($dns_records) {
+                foreach ($dns_records as $dns_record) {
+                    if (!empty($dns_record['ip']) && !in_array($dns_record['ip'], $hosts_to_check)) {
+                        $hosts_to_check[] = $dns_record['ip'];
+                        // Remember IP.
+                        if (!in_array($dns_record['ip'], self::$last_request['ips'])) {
+                            self::$last_request['ips'][$host][] = $dns_record['ip'];
+                        }
+                    }
+                    if (!empty($dns_record['ipv6']) && !in_array($dns_record['ipv6'], $hosts_to_check)) {
+                        $hosts_to_check[] = $dns_record['ipv6'];
+                        // Remember IP.
+                        if (!in_array($dns_record['ipv6'], self::$last_request['ips'])) {
+                            self::$last_request['ips'][$host][] = $dns_record['ipv6'];
+                        }
+                    }
+                }
+            }
+        } else {
+            // $host contains IP.
+            // Remember IP.
+            self::$last_request['ips'][$host][] = $host;
+        }
+
+        foreach ($hosts_to_check as $host_item) {
+            if (!self::isSafeHost($host_item, $restricted_hosts, $host_white_list)) {
                 if ($throw_exception) {
-                    throw new \Exception(__('Domain or IP address is not allowed: :%host%. Whitelist it via APP_REMOTE_HOST_WHITE_LIST .env parameter.', ['%host%' => $parts['host']]), 1);
+                    throw new \Exception(__('Domain or IP address is not allowed: :%host%. Whitelist it via APP_REMOTE_HOST_WHITE_LIST .env parameter.', ['%host%' => $host_item]), self::EXCEPTION_UNSAFE_URL);
                 } else {
                     return '';
                 }
             }
         }
 
-        // Sanitize host IP address.
-        $remote_host_ip = gethostbyname($parts['host']);
-        if (!in_array($remote_host_ip, $host_white_list) && !self::checkIpByMask($remote_host_ip, $host_white_list)) {
-            if (in_array($remote_host_ip, $restricted_hosts) || self::checkIpByMask($remote_host_ip, $restricted_hosts)) {
-                if ($throw_exception) {
-                    throw new \Exception(__('Domain or IP address is not allowed: :%host%. Whitelist it via APP_REMOTE_HOST_WHITE_LIST .env parameter.', ['%host%' => $remote_host_ip]), 1);
-                } else {
-                    return '';
-                }
-            }
+        if (empty(self::$last_request['ips'][$host])) {
+            self::$last_request['ips'][$host][] = $host;
         }
 
         return $url;
     }
 
-    // Get last redicred URL.
-    public static function curlGetLastRedirectedUrl($url, $throw_exception = false)
+    public static function isSafeHost($host, $restricted_hosts = [], $host_white_list = [])
     {
-        $ch = curl_init();
+        if (in_array($host, $host_white_list) || self::checkIpByMask($host, $host_white_list)) {
+            return true;
+        }
+
+        // Is IP restricted.
+        if (in_array($host, $restricted_hosts) || self::checkIpByMask($host, $restricted_hosts)) {
+            return false;
+        }
+
+        // IPv6 transition mechanisms (6to4, Teredo, NAT64) embed an IPv4
+        // address inside an IPv6 address. Prefix-only blocking of
+        // 2002::/16, 2001:0000::/32, 64:ff9b::/96, etc. above only stops
+        // this host from routing the address as a transition address —
+        // it does not stop a downstream proxy/CDN/gateway that DOES
+        // support 6to4/NAT64/Teredo from resolving it back to the
+        // embedded internal IPv4 address. Decode and re-check it here.
+        foreach (self::extractEmbeddedIPv4($host) as $embedded_ip) {
+            if (in_array($embedded_ip, $restricted_hosts) || self::checkIpByMask($embedded_ip, $restricted_hosts)) {
+                return false;
+            }
+        }
+
+        // Hex integer or 0x7f.0x0.0x0.0x1
+        if (substr($host, 0, 2) == '0x') {
+            return false;
+        }
+
+        if (self::isValidIp($host)) {
+            // Is IP canonical.
+            // This accepts only standard IPv4/IPv6 text forms.
+            // Values like 127.1 or 2130706433 are rejected.
+            if (inet_pton($host) === false) {
+                return false;
+            }
+        } else {
+            // If $host is an IP address, make sure that it's canonical.
+
+            // Convert IDN to ASCII.
+            $ascii = idn_to_ascii($host, IDNA_DEFAULT, INTL_IDNA_VARIANT_UTS46);
+
+            if ($ascii === false || filter_var($ascii, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) === false) {
+                // This is NOT a host name, this is IP - make sure that it's canonical.
+                if (inet_pton($host) === false) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    public static function isValidIp($ip)
+    {
+        return filter_var($ip, FILTER_VALIDATE_IP);
+    }
+
+    // Normalize URLs with IPv6 addresses by adding brackets.
+    // URLs with port must already have brackets.
+    public static function normalizeIPv6InUrl($url)
+    {
+        // Skip if already has brackets
+        if (preg_match('/\[[a-fA-F0-9:\.]+\]/', $url)) {
+            return $url;
+        }
+
+        // Skip host with port (http://127.0.0.1:7700)
+        if (preg_match('/^https?:\/\/[^\/?#:]+:\d+([\/?#]|$)/', $url)) {
+            return $url;
+        }
+
+        $pattern = '/^(https?:\/\/)([^\/?#]+:[^\/?#]+)([\/?#]+|$)/';
+
+        return preg_replace($pattern, '$1[$2]$3', $url);
+    }
+
+    // Get next redicred URL and response body.
+    public static function curlGetNextRedirect($url, $throw_exception = false, $ch = null)
+    {
+        $close_handle = false;
+
+        if (!$ch) {
+            $ch = curl_init();
+            \Helper::setCurlDefaultOptions($ch);
+            $close_handle = true;
+        } else {
+            //curl_setopt($ch, CURLOPT_TIMEOUT, 180);
+        }
 
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
-        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, 1);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, 0);
+        //curl_setopt($ch, CURLOPT_MAXREDIRS, 1);
         curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-
+        curl_setopt($ch, CURLOPT_HEADER, 1);
         curl_setopt($ch, CURLOPT_URL, $url);
-        // Get last effective URL.
-        
-        \Helper::setCurlDefaultOptions($ch);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 180);
-        curl_exec($ch);
+
+        //curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+        $response = curl_exec($ch);
 
         $curl_errno = curl_errno($ch);
 
+        //$redirected_url = curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
+
+        //if ($curl_errno && $curl_errno != CURLE_TOO_MANY_REDIRECTS && !$redirected_url) {
         if ($curl_errno) {
+            // Could not connect to host.
+            // if ($curl_errno == CURLE_COULDNT_CONNECT) {
+            //     return $url;
+            // }
             if ($throw_exception) {
                 throw new \Exception('Could not check URL contents by following redirects: '.$curl_errno, 1);
             } else {
@@ -2056,12 +2674,31 @@ class Helper
             }
         }
 
-        $last_redirected_url = curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
-        if (PHP_VERSION_ID < 80000) {
+        //$info = curl_getinfo($ch);
+        //if ($info['http_code'] >= 300 && $info['http_code'] < 400) {
+
+        // Extract Location header from response.
+        $redirected_url = '';
+
+        $header_size = curl_getinfo($ch, CURLINFO_HEADER_SIZE);
+        $headers = substr($response ?? '', 0, $header_size);
+        preg_match('/Location: (.*)/i', $headers, $matches);
+
+        if (isset($matches[1])) {
+            $redirected_url = trim($matches[1]);
+        }
+        //}
+
+        if ($close_handle && PHP_VERSION_ID < 80000) {
             \curl_close($ch);
         }
 
-        return $last_redirected_url;
+        // Remember response body.
+        if ($ch) {
+            self::$last_request['response'] = (string)substr($response ?? '', $header_size);
+        }
+
+        return $redirected_url;
     }
 
     // Returns mask or false.
@@ -2077,6 +2714,139 @@ class Helper
         }
         return false;
     }
+
+    /**
+     * Extract IPv4 address(es) embedded in an IPv6 transition-mechanism
+     * address (6to4, Teredo, NAT64), so the embedded address can be
+     * re-checked against the SSRF blocklist.
+     *
+     * https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-v5xm-qw3f-qm98
+     *
+     * @param  string $ip
+     * @return array List of embedded IPv4 addresses found (may be empty;
+     *                Teredo can yield two: server and client).
+     */
+    public static function extractEmbeddedIPv4($ip)
+    {
+        $embedded = [];
+
+        // Strip brackets / zone id (e.g. 'fe80::1%eth0') before parsing.
+        $ip = trim($ip ?? '', '[]');
+        $ip = preg_replace('/%.*$/', '', $ip);
+
+        if (strpos($ip, ':') === false) {
+            return $embedded; // Not IPv6, nothing to extract.
+        }
+
+        $packed = @inet_pton($ip);
+        if ($packed === false || strlen($packed) !== 16) {
+            return $embedded; // Not a valid, canonical IPv6 address.
+        }
+
+        $hex = bin2hex($packed); // 32 hex chars = 128 bits.
+
+        // 6to4 (2002::/16): 2002:WWXX:YYZZ::/16 - the IPv4 is packed into
+        // the 32 bits immediately following the 2002 prefix.
+        if (substr($hex, 0, 4) === '2002') {
+            $v4 = self::hexToIPv4(substr($hex, 4, 8));
+            if ($v4) {
+                $embedded[] = $v4;
+            }
+        }
+
+        // Teredo (2001:0000::/32): 2001:0000:SERVER-V4:FLAGS:PORT:CLIENT-V4
+        // (client IPv4 is XOR-obfuscated with 0xFFFFFFFF per RFC 4380).
+        // Both the server and client addresses are attacker-influenced
+        // input here, so check both.
+        if (substr($hex, 0, 8) === '20010000') {
+            $server_v4 = self::hexToIPv4(substr($hex, 8, 8));
+            if ($server_v4) {
+                $embedded[] = $server_v4;
+            }
+
+            $client_hex = substr($hex, 24, 8);
+            if (strlen($client_hex) === 8) {
+                $client_int = hexdec($client_hex) ^ 0xFFFFFFFF;
+                $embedded[] = long2ip($client_int);
+            }
+        }
+
+        // NAT64 Well-Known Prefix (64:ff9b::/96, RFC 6052):
+        // 64:ff9b:0000:0000:0000:0000:xxxx:xxxx - last 32 bits = IPv4.
+        if (substr($hex, 0, 24) === '0064ff9b0000000000000000') {
+            $v4 = self::hexToIPv4(substr($hex, 24, 8));
+            if ($v4) {
+                $embedded[] = $v4;
+            }
+        }
+
+        // NAT64 Local-Use Prefix (64:ff9b:1::/48, RFC 8215). Operators may
+        // choose any prefix length from /32 to /96 within this block, so
+        // the exact position of the embedded IPv4 isn't fixed. As a
+        // conservative heuristic, decode the last 32 bits whenever the
+        // /48 local-use prefix matches.
+        if (substr($hex, 0, 12) === '0064ff9b0001') {
+            $v4 = self::hexToIPv4(substr($hex, 24, 8));
+            if ($v4) {
+                $embedded[] = $v4;
+            }
+        }
+
+        return array_unique($embedded);
+    }
+
+    /**
+     * Convert 8 hex characters (32 bits) to dotted-quad IPv4 notation.
+     *
+     * @param  string $hex
+     * @return string|null
+     */
+    public static function hexToIPv4($hex)
+    {
+        if (strlen($hex) !== 8 || !ctype_xdigit($hex)) {
+            return null;
+        }
+
+        return implode('.', [
+            hexdec(substr($hex, 0, 2)),
+            hexdec(substr($hex, 2, 2)),
+            hexdec(substr($hex, 4, 2)),
+            hexdec(substr($hex, 6, 2)),
+        ]);
+    }
+
+    /**
+     * Convert hexadecimal representation to IP address (IPv4 or IPv6):
+     * - 0x7f000001 >> 127.0.0.1
+     * 
+     * @param string $hex Hexadecimal string (with or without '0x' prefix)
+     * @return string|false IP address, or false on failure
+     */
+    public static function hexToIp($hex)
+    {
+        // Remove '0x' or '0X' prefix if present
+        $clean_hex = preg_replace('/^0x/i', '', $hex);
+
+        // Validate hex string
+        if (!preg_match('/^[0-9a-f]+$/i', $clean_hex)) {
+            return false;
+        }
+
+        // Pad to even length for bin2hex compatibility
+        if (strlen($clean_hex) % 2 !== 0) {
+            $clean_hex = '0' . $clean_hex;
+        }
+
+        $packed = hex2bin($clean_hex);
+        if ($packed === false) {
+            return false;
+        }
+
+        $ip = inet_ntop($packed);
+
+        return $ip !== false ? $ip : false;
+    }
+
     public static function getTempDir()
     {
         return sys_get_temp_dir() ?: '/tmp';
@@ -2107,7 +2877,7 @@ class Helper
         }
     }
 
-    public static function sanitizeUploadedFileName($file_name, $uploaded_file = null, $contents = null, $mime_type = '', $upload_mode = self::UPLOAD_MODE_DEFAULT)
+    public static function sanitizeUploadedFileName($file_name, $uploaded_file = null, $contents = null, $mime_type = '', $upload_mode = self::UPLOAD_MODE_DEFAULT, $allowed_exts = [])
     {
         $pdf_mime_types = [
             'application/pdf', 'application/x-pdf', 'application/acrobat',
@@ -2139,7 +2909,7 @@ class Helper
         $escaped_regex = preg_quote(implode('', $illegal_chars), '/');
 
         // https://github.com/freescout-helpdesk/freescout/issues/3377
-        $file_name = mb_convert_encoding($file_name, 'UTF-8', 'UTF-8');
+        $file_name = \Helper::mbConvertEncoding($file_name, 'UTF-8', 'UTF-8');
         $file_name = preg_replace('/[' . $escaped_regex . ']/', '_', $file_name);
         $file_name = preg_replace("/[\t\r\n]/", '', $file_name);
         // Remove unprintable characters and invalid unicode characters.
@@ -2150,7 +2920,10 @@ class Helper
 
         // Add underscore to the extension if file has restricted extension.
         $rename = false;
-        if (preg_match('/('.implode('|', self::$restricted_extensions).')/', $ext) || mb_substr($file_name, 0, 1) == '.') {
+        if (preg_match('/^('.implode('|', self::$restricted_extensions).')$/', $ext) 
+            || ($allowed_exts && !preg_match('/^('.implode('|', $allowed_exts).')$/', $ext) )
+            || mb_substr($file_name, 0, 1) == '.'
+        ) {
             $rename = true;
         } elseif ($upload_mode == self::UPLOAD_MODE_BY_CUSTOMER) {
             $customer_allowed_extensions = config('app.customer_allowed_extensions') ?? [];
@@ -2213,6 +2986,7 @@ class Helper
         return mb_strtolower(parse_url($url ?: config('app.url'), PHP_URL_SCHEME) ?: 'http');
     }
 
+    // Check if APP_URL contains https:// protocol.
     public static function isHttps($url = '')
     {
         if (\Helper::isInstaller()) {
@@ -2374,6 +3148,8 @@ class Helper
             'fpassthru (PHP)'  => function_exists('fpassthru'),
             'symlink (PHP)'    => function_exists('symlink'),
             'iconv (PHP)'      => function_exists('iconv'),
+            'dns_get_record (PHP)'  => function_exists('dns_get_record'),
+            'inet_pton (PHP)'  => function_exists('inet_pton'),
             // If posix_isatty() function is not enabled on the server the question in the
             // console command makes it wait infinitely and be aborted.
             // Commands should avoid using interctive functions or use special flags.
@@ -2390,7 +3166,11 @@ class Helper
 
     public static function isConsole()
     {
-        return app()->runningInConsole();
+        if (self::$is_console === null) {
+            self::$is_console = app()->runningInConsole();
+        }
+
+        return self::$is_console;
     }
 
     public static function isCron()
@@ -2422,7 +3202,7 @@ class Helper
         if (\Option::get('send_emails_problem')) {
             $flashes[] = [
                 'type'      => 'warning',
-                'text'      => __('There is a problem processing outgoing mail queue — an admin should check :%a_begin%System Status:%a_end% and :%a_begin_recommendations%Recommendations:%a_end%', ['%a_begin%' => '<a href="'.route('system').'#cron" target="_blank">', '%a_end%' => '</a>', /*'%a_begin_logs%' => '<a href="'.route('logs', ['name' => 'send_errors']).'#cron" target="_blank">',*/ '%a_begin_recommendations%' => '<a href="'.config('app.freescout_repo').'/wiki/Background-Jobs" target="_blank">']),
+                'text'      => __('There is a problem processing outgoing mail queue — an admin should check :%a_begin%System Status:%a_end% and :%a_begin_recommendations%Recommendations:%a_end%', ['%a_begin%' => '<a href="'.route('system').'#cron">', '%a_end%' => '</a>', /*'%a_begin_logs%' => '<a href="'.route('logs', ['name' => 'send_errors']).'#cron" target="_blank">',*/ '%a_begin_recommendations%' => '<a href="'.config('app.freescout_repo').'/wiki/Background-Jobs">']),
                 'unescaped' => true,
             ];
         }
@@ -2444,6 +3224,9 @@ class Helper
     {
         if ((int)ini_get('pcre.backtrack_limit') <= 1000000) {
             ini_set('pcre.backtrack_limit', 1000000000);
+        }
+        if ((int)ini_get('pcre.recursion_limit') <= 1000000) {
+            ini_set('pcre.recursion_limit', 1000000000);
         }
     }
 
@@ -2493,7 +3276,7 @@ class Helper
         curl_setopt($ch, CURLOPT_TIMEOUT, config('app.curl_timeout'));
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, config('app.curl_connect_timeout'));
         curl_setopt($ch, CURLOPT_PROXY, config('app.proxy'));        
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, config('app.curl_ssl_verifypeer'));        
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, config('app.curl_ssl_verifypeer'));
     }
 
     public static function setGuzzleDefaultOptions($params = [])
@@ -2520,11 +3303,13 @@ class Helper
 
     public static function cspMetaTag()
     {
-        // Disabled to improve security.
-        // if (!config('app.csp_enabled')) {
-        //     return '';
-        // }
+        $csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"".self::getCspValue()."\">";
 
+        return $csp;
+    }
+
+    public static function getCspValue()
+    {
         $nonce = \Helper::cspNonce();
 
         $script_src = config('app.csp_script_src').' '.\Eventy::filter('csp.script_src', '');
@@ -2546,9 +3331,10 @@ class Helper
 
         //  frame-src https://recaptcha.net; connect-src https://recaptcha.net;
         //  The frame-ancestors is ignored when delivered via a meta element.
-        $csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"base-uri 'none'; default-src 'self' ".self::sanitizeCsp($script_domains)."; img-src * 'self' data:; font-src * 'self' data:; style-src * 'self' 'unsafe-inline'; form-action 'self' ".self::sanitizeCsp(\Eventy::filter('csp.form_action', ''), true)."; frame-src * 'self'; script-src 'self' 'nonce-".$nonce."' "
+        //  "data:" in framce-src: https://github.com/freescout-help-desk/freescout/issues/5630
+        $csp = "base-uri 'none'; default-src 'self' ".self::sanitizeCsp($script_domains)."; img-src * 'self' data:; font-src * 'self' data:; style-src * 'self' 'unsafe-inline'; form-action 'self' ".self::sanitizeCsp(\Eventy::filter('csp.form_action', ''), true)."; frame-src * 'self' data:; script-src 'self' 'nonce-".$nonce."' "
             .self::sanitizeCsp($script_src).";"
-            .self::sanitizeCsp(config('app.csp_custom').self::sanitizeCsp(\Eventy::filter('csp.custom', '')))."\">";
+            .self::sanitizeCsp(config('app.csp_custom').self::sanitizeCsp(\Eventy::filter('csp.custom', '')));
 
         return $csp;
     }
@@ -2722,5 +3508,178 @@ class Helper
 
         // Default to true for modern browsers.
         return true;
+    }
+
+    public static function checkBrowser($request = null)
+    {
+        $result = [
+            'status' => 'success',
+            'msg' => '',
+        ];
+
+        if (!$request) {
+            $request = request();
+        }
+
+        $user_agent = $request->server('HTTP_USER_AGENT') ?? '';
+
+        $allowed_user_agents = explode('|', strtolower(config('app.allowed_user_agents') ?? ''));
+
+        if (in_array(strtolower($user_agent), $allowed_user_agents)) {
+            return $result;
+        }
+
+        // Make sure that browser supports CSP (Content Security Policy).
+        if (!\Helper::isCspSupported($user_agent)) {
+            $result['status'] = 'error';
+            //$result['msg'] = 'On '.$request->fullUrl().' page it was detected that your browser does not support Content Security Policy (CSP). Please use a modern browser or send to FreeScout Team ('.config('app.freescout_url').'/contact-us/) your browser info: '.$user_agent;
+            $result['msg'] = 'On '.$request->fullUrl().' page it was detected that your browser does not support Content Security Policy (CSP): '.$user_agent.'. Please use a modern browser or contact administrator to disable the browser check.';
+        }
+
+        return $result;
+    }
+
+    public static function hmacHash($data, $key = null)
+    {
+        if ($key === null) {
+            $key = config('app.key');
+        }
+        return hash_hmac('sha512', $data, $key);
+    }
+
+    /**
+     * Sanitize email address.
+     */
+    public static function sanitizeEmail($email)
+    {
+        return Email::sanitizeEmail($email);
+    }
+
+    public static function createCarbonDateFromFormat($string, $format = 'Y-m-d H:i:s')
+    {
+        if (empty($string)) {
+            return null;
+        }
+        try {
+            return Carbon::createFromFormat($format, $string);
+        } catch (\Exception $e) {
+            return null;
+        }
+    }
+
+    public static function carbonDateParse($string, $timezone = null)
+    {
+        if (empty($string)) {
+            return null;
+        }
+        try {
+            if ($timezone) {
+                return Carbon::parse($string, $timezone);
+            } else {
+                return Carbon::parse($string);
+            }
+        } catch (\Exception $e) {
+            return null;
+        }
+    }
+
+    public static function isCarbon($date)
+    {
+        if (!is_object($date)) {
+            return false;
+        }
+        return get_class($date) == 'Carbon\Carbon';
+    }
+
+    public static function hashEquals($known_string, $string_to_check)
+    {
+        return hash_equals((string)$known_string, (string)$string_to_check);
+    }
+
+    public static function curlClose($ch)
+    {
+        try {
+            if (PHP_VERSION_ID >= 80000) {
+                unset($ch);
+            } else {
+                curl_close($ch);
+            }
+        } catch (\Exception $e) {
+            // Do nothing.
+        }
+    }
+
+    public static function memoryCacheEnabled()
+    {
+        return !self::isConsole();
+    }
+
+    // "key" may use "dot" notation: conversation.id
+    public static function memoryCacheGet($key)
+    {
+        if (!\Helper::memoryCacheEnabled()) {
+            return null;
+        }
+        return array_get(self::$memory_cache, $key);
+    }
+
+    // "key" may use "dot" notation: conversation.id
+    public static function memoryCachePut($key, $value)
+    {
+        if (!\Helper::memoryCacheEnabled()) {
+            return false;
+        }
+        array_set(self::$memory_cache, $key, $value);
+    }
+
+    public static function isLocalStorage($disk = '')
+    {
+        if ($disk) {
+            return \Storage::disk($disk)->getDriver()->getAdapter() instanceof \League\Flysystem\Adapter\Local;
+        } else {
+            return config('filesystems.default') == 'local';
+        }
+    }
+
+    public static function openLinksInNewTab()
+    {
+        return (bool)config('app.open_links_in_new_tab');
+    }
+
+    /**
+     * Colour mode chosen in the Appearance menu: light, dark or auto (match the device).
+     * The cookie is set by JS, so it is read directly (it is not encrypted).
+     */
+    public static function getColorMode()
+    {
+        $mode = $_COOKIE['fs_color_mode'] ?? '';
+
+        return in_array($mode, ['dark', 'auto']) ? $mode : 'light';
+    }
+
+    /**
+     * Initials (two letters) and a colour number (0-5) for the avatar in the conversations list.
+     * If there is no name, the part of the email before @ is used. Returns null if there are no letters.
+     */
+    public static function getAvatarData($name, $email = '')
+    {
+        $name = trim(str_replace("\xC2\xA0", ' ', (string)$name));
+        $email = trim((string)$email);
+        $source = $name != '' ? $name : explode('@', $email)[0];
+
+        // Words with at least one letter in any script ("Customer 12" -> "Customer").
+        $words = array_values(array_filter(preg_split('/[\s._-]+/u', $source), function ($word) {
+            return preg_match('/\p{L}/u', $word);
+        }));
+        if (!$words) {
+            return null;
+        }
+        $first = mb_substr($words[0], 0, 1);
+        $second = count($words) > 1 ? mb_substr($words[count($words) - 1], 0, 1) : mb_substr($words[0], 1, 1);
+
+        return [
+            'initials' => mb_strtoupper($first.$second),
+            'color'    => abs(crc32(mb_strtolower($email != '' ? $email : $name))) % 6,
+        ];
     }
 }

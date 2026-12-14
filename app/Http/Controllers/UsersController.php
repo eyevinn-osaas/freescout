@@ -32,7 +32,14 @@ class UsersController extends Controller
     {
         $this->authorize('create', 'App\User');
 
-        $users = User::nonDeleted()->get();
+        $users_query = User::nonDeleted();
+
+        // Exclude admins from list for non-admins.
+        if (!auth()->user()->isAdmin()) {
+            $users_query->where('role', User::ROLE_USER);
+        }
+
+        $users = $users_query->get();
         $users = User::sortUsers($users);
 
         return view('users/users', ['users' => $users]);
@@ -44,7 +51,7 @@ class UsersController extends Controller
     public function create()
     {
         $this->authorize('create', 'App\User');
-        $mailboxes = Mailbox::all();
+        $mailboxes = auth()->user()->mailboxesCanView();
 
         return view('users/create', ['mailboxes' => $mailboxes]);
     }
@@ -62,7 +69,7 @@ class UsersController extends Controller
 
         $rules = [
             'first_name' => 'required|string|max:20',
-            'last_name'  => 'required|string|max:30',
+            'last_name'  => 'max:30',
             'email'      => 'required|string|email|max:100|unique:users',
             //'role'       => ['required', Rule::in(array_keys(User::$roles))],
         ];
@@ -96,7 +103,7 @@ class UsersController extends Controller
 
         $data = [
             'first_name' => $request->first_name,
-            'last_name' => $request->last_name,
+            'last_name' => $request->last_name ?? '',
             'email' => $request->email,
             'password' => $password,
         ];
@@ -114,7 +121,15 @@ class UsersController extends Controller
         $user = \Eventy::filter('user.create_save', $user, $request);
         $user->save();
 
-        $user->mailboxes()->sync($request->mailboxes ?: []);
+        $mailbox_ids = $request->mailboxes ?: [];
+
+        if (!$auth_user->isAdmin()) {
+            // Exlude mailboxes to which current user has no access.
+            // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-w36p-9vhj-x273
+            $mailbox_ids = array_intersect($mailbox_ids, $auth_user->mailboxesIdsCanView());
+        }
+
+        $user->mailboxes()->sync($mailbox_ids);
         $user->syncPersonalFolders($request->mailboxes);
 
         // Send invite
@@ -177,7 +192,7 @@ class UsersController extends Controller
         // This is also present in PublicController::userSetup
         $validator = Validator::make($request->all(), [
             'first_name'  => 'required|string|max:20',
-            'last_name'   => 'required|string|max:30',
+            'last_name'   => 'max:30',
             'email'       => 'required|string|email|max:100|unique:users,email,'.$id,
             //'emails'      => 'max:100',
             'job_title'   => 'max:100',
@@ -263,6 +278,7 @@ class UsersController extends Controller
             'role',
             'status',
             'email',
+            'only_assigned_tickets',
         ];
         $nonfillable_fields = [
             'type',
@@ -282,6 +298,14 @@ class UsersController extends Controller
         }
 
         $user->setData($request_data);
+
+        if ($auth_user->isAdmin() && !$user->isAdmin()) {
+            if (!empty($request_data['only_assigned_tickets'])) {
+                $user->addPermission(User::PERM_ONLY_ASSIGNED_TICKETS, false);
+            } else {
+                $user->removePermission(User::PERM_ONLY_ASSIGNED_TICKETS, false);
+            }
+        }
 
         $user = \Eventy::filter('user.save_profile', $user, $request);
 
@@ -337,6 +361,8 @@ class UsersController extends Controller
 
         $user->mailboxes()->sync($request->mailboxes ?: []);
         $user->syncPersonalFolders($request->mailboxes);
+        // Access to conversations may have been revoked.
+        $user->clearWebsiteNotificationsCache();
 
         // Save permissions.
         $user_permissions = $request->user_permissions ?? [];
@@ -535,6 +561,9 @@ class UsersController extends Controller
                 } elseif ($auth_user->id == $user->id) {
                     // Do not allow admin delete himself.
                     $response['msg'] = __('Not enough permissions');
+                } elseif (!$auth_user->isDummyPassword() && !Hash::check($request->password ?? '', $auth_user->password)) {
+                    // Deleting a user is a destructive action: confirm the password of the admin.
+                    $response['msg'] = __('Please double check your password, and try again');
                 }
 
                 // Check if the user is the only one admin
@@ -621,7 +650,20 @@ class UsersController extends Controller
         }
 
         $user->password = bcrypt($request->password);
+        // Invalidate remember me cookies issued before the password change.
+        $user->setRememberToken(\Illuminate\Support\Str::random(60));
         $user->save();
+
+        // Revoke outstanding password reset tokens: a reset link requested
+        // before the password change must not stay usable after it.
+        \DB::table(config('auth.passwords.users.table', 'password_resets'))
+            ->where('email', $user->email)
+            ->delete();
+
+        // Other sessions of this user are logged out by the AuthenticateSession
+        // middleware as their stored password hash no longer matches.
+        // Keep the current session alive.
+        $request->session()->put('password_hash', $user->getAuthPassword());
 
         $user->sendPasswordChanged();
 

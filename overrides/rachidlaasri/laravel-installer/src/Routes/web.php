@@ -26,15 +26,17 @@ Route::group(['prefix' => $prefix.'install','as' => 'LaravelInstaller::','namesp
         'uses' => 'EnvironmentController@saveWizard'
     ]);
 
-    Route::get('environment/classic', [
-        'as' => 'environmentClassic',
-        'uses' => 'EnvironmentController@environmentClassic'
-    ]);
+    // The "classic" routes are disable.
 
-    Route::post('environment/saveClassic', [
-        'as' => 'environmentSaveClassic',
-        'uses' => 'EnvironmentController@saveClassic'
-    ]);
+    // Route::get('environment/classic', [
+    //     'as' => 'environmentClassic',
+    //     'uses' => 'EnvironmentController@environmentClassic'
+    // ]);
+
+    // Route::post('environment/saveClassic', [
+    //     'as' => 'environmentSaveClassic',
+    //     'uses' => 'EnvironmentController@saveClassic'
+    // ]);
 
     Route::get('requirements', [
         'as' => 'requirements',
@@ -58,7 +60,8 @@ Route::group(['prefix' => $prefix.'install','as' => 'LaravelInstaller::','namesp
 
 });
 
-Route::group(['prefix' => $prefix.'update','as' => 'LaravelUpdater::','namespace' => 'RachidLaasri\LaravelInstaller\Controllers','middleware' => 'web'],function() {
+// Not used.
+/*Route::group(['prefix' => $prefix.'update','as' => 'LaravelUpdater::','namespace' => 'RachidLaasri\LaravelInstaller\Controllers','middleware' => 'web'],function() {
     Route::group(['middleware' => 'update'], function() {
 
         Route::get('/', [
@@ -83,4 +86,4 @@ Route::group(['prefix' => $prefix.'update','as' => 'LaravelUpdater::','namespace
         'as' => 'final',
         'uses' => 'UpdateController@finish'
     ]);
-});
+});*/

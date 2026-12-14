@@ -96,17 +96,24 @@ class ModulesController extends Controller
         if (is_array($modules_directory)) {
             foreach ($modules_directory as $i_dir => $dir_module) {
 
-                $modules_directory[$i_dir] = \App\Module::formatModuleData($dir_module);
+                $dir_module = \App\Module::formatModuleData($dir_module);
+                $modules_directory[$i_dir] = $dir_module;
 
                 // Remove modules without aliases
                 if (empty($dir_module['alias'])) {
                     unset($modules_directory[$i_dir]);
                 }
+
                 $all_modules[$dir_module['alias']] = $dir_module['name'];
+
                 foreach ($installed_modules as $i_installed => $module) {
+
                     if ($dir_module['alias'] == $module['alias']) {
                         // Set image from director
                         $installed_modules[$i_installed]['img'] = $dir_module['img'];
+
+                        $installed_modules[$i_installed] = \App\Module::formatModuleData($installed_modules[$i_installed]);
+
                         // Remove installed modules from modules directory.
                         unset($modules_directory[$i_dir]);
 
@@ -120,11 +127,6 @@ class ModulesController extends Controller
                     }
                 }
 
-                if (empty($dir_module['authorUrl']) || !\App\Module::isOfficial($dir_module['authorUrl'])) {
-                    unset($modules_directory[$i_dir]);
-                    continue;
-                }
-
                 if (!empty($dir_module['requiredPhpExtensions'])) {
                     $modules_directory[$i_dir]['requiredPhpExtensionsMissing'] = \App\Module::getMissingExtensions($dir_module['requiredPhpExtensions']);
                 }
@@ -135,6 +137,9 @@ class ModulesController extends Controller
                 if (\App\Module::isThirdParty($dir_module)) {
                     $third_party_modules[] = $modules_directory[$i_dir];
                     unset($modules_directory[$i_dir]);
+                } elseif (empty($dir_module['authorUrl']) || !\App\Module::isOfficial($dir_module['authorUrl'])) {
+                    unset($modules_directory[$i_dir]);
+                    continue;
                 }
             }
         } else {
@@ -162,16 +167,10 @@ class ModulesController extends Controller
                 $response = $client->request('GET', $latest_version_number_url, \Helper::setGuzzleDefaultOptions());
 
                 // Get the latest version number from the response body
-                $latest_version = trim((string) $response->getBody());
+                $latest_version = \App\Module::parseLatestVersion((string) $response->getBody());
 
                 if (empty($latest_version)) {
                     continue;
-                }
-
-                // If it is the module.json file - try to parse the body.
-                preg_match('#"version":[^"]*"([\d\.]+)"#', $latest_version, $m);
-                if (!empty($m[1])) {
-                    $latest_version = $m[1];
                 }
 
                 // Get the current version of the module
@@ -198,6 +197,10 @@ class ModulesController extends Controller
         // Sort all modules.
         asort($all_modules);
 
+        usort($third_party_modules, function ($a, $b) {
+            return strcasecmp($a['name'], $b['name']);
+        });
+
         return view('modules/modules', [
             'installed_modules' => $installed_modules,
             'modules_directory' => $modules_directory,
@@ -221,10 +224,11 @@ class ModulesController extends Controller
 
         switch ($request->action) {
 
+            // Install module or activate license.
             case 'install':
             case 'activate_license':
                 $license = $request->license;
-                $alias = $request->alias;
+                $alias = preg_replace("#[^a-zA-Z0-9_\-]#", '', $request->alias);
 
                 if (!$license) {
                     $response['msg'] = __('Empty license key');
@@ -317,8 +321,11 @@ class ModulesController extends Controller
                         }
                     }
                 }
-                break;
-
+                // If everything is fine try to activate the Module.
+                if (!empty($response['msg'])) {
+                    break;
+                }
+                // Continue to activation.
             case 'activate':
                 $alias = $request->alias;
                 $module = \Module::findByAlias($alias);
@@ -331,7 +338,7 @@ class ModulesController extends Controller
                 if (!$response['msg']) {
                     if (!empty($module->get('authorUrl')) && $module->isOfficial()) {
                         $params = [
-                            'license'      => $module->getLicense(),
+                            'license'      => $request->license ?: $module->getLicense(),
                             'module_alias' => $alias,
                             'url'          => \App\Module::getAppUrl(),
                         ];
@@ -375,6 +382,53 @@ class ModulesController extends Controller
                                 } else {
                                     // Some unknown error. Do nothing.
                                 }
+                            }
+                        }
+                    } else {
+                        // Check folder names for custom modules o avoid errors after activation:
+                        // Class "Modules\CustomModule\Providers\CustomModuleServiceProvider" not found.
+                        try {
+                            $old_path = '';
+                            $correct_path = '';
+                            foreach (\Module::getScanPaths() as $key => $path) {
+                                $manifests = \Module::getFiles()->glob("{$path}/module.json");
+
+                                is_array($manifests) || $manifests = [];
+
+                                // Determine correct module folder name from providers in module.json.
+                                // Each module must have at least on "provider" specified.
+                                foreach ($manifests as $manifest) {
+                                    $manifest_json = \Nwidart\Modules\Json::make($manifest);
+                                    if ($manifest_json->get('alias') != $alias) {
+                                        continue;
+                                    }
+
+                                    $providers = $manifest_json->get('providers');
+                                    $correct_folder_name = $providers[0] ?? '';
+                                    $correct_folder_name = preg_replace('#^Modules\\\\([^\\\\]+)\\\\.*#', '$1', $correct_folder_name);
+                                    if (!$correct_folder_name) {
+                                        break;
+                                    }
+                                    // Rename module's folder into correct name.
+                                    $old_path = str_replace('/module.json', '', $manifest);
+                                    $correct_path = \Module::getPath().'/'.$correct_folder_name;
+
+                                    if (\File::exists($old_path) && !\File::exists($correct_path)) {
+                                        \File::move($old_path, $correct_path);
+                                         // Re-scan and re-cache modules.
+                                        \Module::scan();
+                                    }
+                                    break;
+                                }
+                            }
+                        } catch (\Exception $e) {
+                            if ($old_path && $correct_path) {
+                                $response['msg'] = __('Rename ":old_path" into ":new_path"', [
+                                    'old_path' => str_replace(\Module::getPath(), '/Modules', $old_path),
+                                    'new_path' => str_replace(\Module::getPath(), '/Modules', $correct_path),
+                                ]);
+                            } else {
+                                \Helper::logException($e, '[Modules] Error occured checking module folder name on activation');
                             }
                         }
                     }
@@ -523,6 +577,8 @@ class ModulesController extends Controller
                             $response['status'] = 'success';
                         } elseif (!empty($result['error'])) {
                             $response['msg'] = \App\Module::getErrorMessage($result['error'], $result);
+                        } elseif (!empty($result['status']) && $result['status'] == 'error') {
+                            $response['msg'] = __('License key does not exist');
                         } else {
                             $response['msg'] = __('Error occurred. Please try again later.');
                         }

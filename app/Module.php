@@ -35,6 +35,11 @@ class Module extends Model
         return self::$modules;
     }
 
+    public static function clearModulesCache()
+    {
+        self::$modules = null;
+    }
+
     public static function isActive($alias)
     {
         $module = self::getByAlias($alias);
@@ -50,7 +55,21 @@ class Module extends Model
         $module = self::getByAliasOrCreate($alias);
         $module->active = $active;
         if ($save) {
-            $module->save();
+            try {
+                $module->save();
+            } catch (\Exception $e) {
+                if (strstr($e->getMessage(), 'Integrity constraint violation')) {
+                    // SQLSTATE[23000]: Integrity constraint violation.
+                    self::clearModulesCache();
+                    $module = self::getByAliasOrCreate($alias);
+                    if ($module) {
+                        $module->active = $active;
+                        $module->save();
+                    }
+                } else {
+                    throw $e;
+                }
+            }
         }
 
         return true;
@@ -155,7 +174,7 @@ class Module extends Model
             return '';
         }
 
-        return \Helper::decrypt($value);
+        return \Helper::decrypt($value) ?: $value;
     }
 
     public static function normalizeAlias($alias)
@@ -263,10 +282,7 @@ class Module extends Model
     public static function formatModuleData($module_data)
     {
         // Add (Third-Party).
-        if (\App\Module::isOfficial($module_data['authorUrl']) 
-            && $module_data['author'] != 'FreeScout'
-            && mb_substr(trim($module_data['name']), -1) != ']'
-        ) {
+        if (self::isThirdParty($module_data) && mb_substr(trim($module_data['name']), -1) != ']') {
             $module_data['name'] = $module_data['name'].' ['.__('Third-Party').']';
         }
         return $module_data;
@@ -274,7 +290,7 @@ class Module extends Model
 
     public static function isThirdParty($module_data)
     {
-        if (\App\Module::isOfficial($module_data['authorUrl']) 
+        if (\App\Module::isOfficial($module_data['detailsUrl']) 
             && $module_data['author'] != 'FreeScout'
         ) {
             return true;
@@ -568,6 +584,24 @@ class Module extends Model
         }
 
         return $result;
+    }
+
+    /**
+     * Get the version number from the contents of the module's latestVersionUrl.
+     * It can be a plain version number or the module.json file.
+     * https://github.com/freescout-help-desk/freescout/issues/4611
+     */
+    public static function parseLatestVersion($contents)
+    {
+        $latest_version = trim((string) $contents);
+
+        // If it is the module.json file - try to parse the body.
+        preg_match('#"version":[^"]*"([\d\.]+)"#', $latest_version, $m);
+        if (!empty($m[1])) {
+            $latest_version = $m[1];
+        }
+
+        return $latest_version;
     }
 
     public static function getErrorMessage($code, $result = null)

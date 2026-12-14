@@ -4,6 +4,7 @@ namespace App\Listeners;
 
 use App\Conversation;
 use App\Customer;
+use App\Thread;
 
 class SendReplyToCustomer
 {
@@ -33,7 +34,11 @@ class SendReplyToCustomer
             }
         }
 
-        $replies = $conversation->getReplies();
+        // Get threads with line items, line items are needed
+        // to show proper signature when conversation is being moved
+        // between mailboxes.
+        //$replies = $conversation->getReplies();
+        $replies = $conversation->getThreads(null, null, [Thread::TYPE_CUSTOMER, Thread::TYPE_MESSAGE, Thread::TYPE_LINEITEM]);
 
         // Ignore imported messages.
         if ($replies && $replies->first() && $replies->first()->imported) {
@@ -50,7 +55,28 @@ class SendReplyToCustomer
                     $replies->forget($i);
                 }
             }
+        } else {
+            // If thread is not provided - stop.
+            // It allows to trigger event but avoid sending an email to customer.
+            return;
         }
+
+        // In order to show proper signature.
+        // https://github.com/freescout-help-desk/freescout/issues/5419
+        $mailbox_change_history = [];
+        $new_mailbox_id = null;
+        foreach ($replies as $i => $reply) {
+            if ($reply->action_type == Thread::ACTION_TYPE_MOVED_FROM_MAILBOX && is_numeric($reply->action_data)) {
+                $new_mailbox_id = (int)$reply->action_data;
+            }
+            if ($reply->isReply() && $new_mailbox_id !== null) {
+                $mailbox_change_history[$reply->id] = $new_mailbox_id;
+                $new_mailbox_id = null;
+            }
+        }
+
+        // Now remove line items.
+        $replies = $replies->whereIn('type', [Thread::TYPE_CUSTOMER, Thread::TYPE_MESSAGE]);
 
         // Allow to cancel mail sending if needed.
         $skip_send = \Eventy::filter('conversation.skip_send_reply_to_customer', false, $conversation, $replies);
@@ -61,7 +87,10 @@ class SendReplyToCustomer
         // Chat conversation.
         if ($conversation->isChat()) {
             \Helper::backgroundAction('chat_conversation.send_reply', [$conversation, $replies, $conversation->customer], now()->addSeconds(Conversation::UNDO_TIMOUT));
-            return;
+            // If the agent has chosen so, the reply is also sent to the customer by email.
+            if (!$main_customer_email || !$thread->getMeta(Thread::META_CHAT_SEND_EMAIL)) {
+                return;
+            }
         }
 
         // We can not check imported here, as after conversation has been imported via API

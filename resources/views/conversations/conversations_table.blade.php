@@ -20,6 +20,11 @@
         // Preload users and customers
         App\Conversation::loadUsers($conversations);
         App\Conversation::loadCustomers($conversations);
+        if ($folder->type == App\Folder::TYPE_CLOSED) {
+            $conversations->getCollection()->load('closed_by_user');
+        } elseif ($folder->type == App\Folder::TYPE_DELETED) {
+            App\Conversation::loadDeletedByUsers($conversations);
+        }
 
         // Get information on viewers
         if (empty($no_checkboxes)) {
@@ -29,9 +34,20 @@
         $conversations = \Eventy::filter('conversations_table.preload_table_data', $conversations);
         $show_assigned = ($folder->type == App\Folder::TYPE_ASSIGNED || $folder->type == App\Folder::TYPE_CLOSED || !array_key_exists($folder->type, App\Folder::$types));
 
+        $folder_action_label = '';
+        if (!empty($folder->id) && $folder->total_count) {
+            if ($folder->type == App\Folder::TYPE_DELETED) {
+                $folder_action_label = __('Empty Trash');
+            } elseif ($folder->type == App\Folder::TYPE_SPAM) {
+                $folder_action_label = __('Delete All');
+            }
+        }
+
         if (!isset($params)) {
             $params = [];
         }
+
+        $target_blank = !empty($params['target_blank']);
 
         // For customer profile.
         if (!empty($params['no_customer'])) {
@@ -62,13 +78,21 @@
         $columns[] = 'date';
 
         $col_counter = 6;
+
+        $active_count = null;
+        if (isset($folder->active_count) && !$folder->isIndirect()) {
+            $active_count = $folder->getActiveCount();
+        }
     @endphp
 
-    {{--@if (!request()->get('page'))--}}
+    @if (empty($is_ajax))
         @include('/conversations/partials/bulk_actions')
-    {{--@endif--}}
+    @endif
 
     <table class="table-conversations table @if (!empty($params['show_mailbox']))show-mailbox @endif" data-page="{{ (int)request()->get('page', 1) }}" @foreach ($params as $param_name => $param_value) data-param_{{ $param_name }}="{{ $param_value }}" @endforeach @if (!empty($conversations_filter)) @foreach ($conversations_filter as $filter_field => $filter_value) data-filter_{{ $filter_field }}="{{ $filter_value }}" @endforeach @endif @foreach ($sorting as $sorting_name => $sorting_value) data-sorting_{{ $sorting_name }}="{{ $sorting_value }}" @endforeach >
+        @if (!empty($folder->id) && count($conversations))
+            <caption class="conv-table-caption @if ($folder_action_label) conv-table-caption-with-action @endif"><div class="conv-table-title"><h1>{{ $folder->getTypeName() }}</h1><span class="conv-table-count">{{ __(':count conversations', ['count' => ($active_count != null ? $active_count : $conversations->total())]) }}{{--@if ($active_count && $conversations->total() != $active_count) &nbsp;·&nbsp; {{ $active_count }} {{ __('active') }} @endif--}}</span>@if ($folder_action_label)<a href="#" class="btn btn-primary conv-table-action mailbox-empty-folder">{{ $folder_action_label }}</a>@endif</div></caption>
+        @endif
         <colgroup>
             {{-- todo: without this column table becomes not 100% wide --}}
             <col class="conv-current">
@@ -134,9 +158,20 @@
         </thead>
         <tbody>
             @foreach ($conversations as $conversation)
-                <tr class="conv-row @action('conversations_table.row_class', $conversation) @if ($conversation->isActive()) conv-active @endif @if ($conversation->isSpam()) conv-spam @endif" data-conversation_id="{{ $conversation->id }}">
+                @php
+                    $conv_date_actor = null;
+                    if ($folder->type == App\Folder::TYPE_CLOSED) {
+                        $conv_date_actor = $conversation->closed_by_user;
+                        if ($conv_date_actor && $conversation->closed_by_user_id == $conversation->user_id) {
+                            $conv_date_actor = null;
+                        }
+                    } elseif ($folder->type == App\Folder::TYPE_DELETED) {
+                        $conv_date_actor = $conversation->deleted_by_user;
+                    }
+                @endphp
+                <tr class="conv-row @if ($conv_date_actor) has-date-actor @endif @action('conversations_table.row_class', $conversation) @if ($conversation->isActive()) conv-active @endif @if ($conversation->isSpam()) conv-spam @endif" data-conversation_id="{{ $conversation->id }}">
                     @if (empty($no_checkboxes))<td class="conv-current">@if (!empty($viewers[$conversation->id]))
-                                <div class="viewer-badge @if (!empty($viewers[$conversation->id]['replying'])) viewer-replying @endif" data-toggle="tooltip" title="@if (!empty($viewers[$conversation->id]['replying'])){{ __(':user is replying', ['user' => $viewers[$conversation->id]['user']->getFullName()]) }}@else{{ __(':user is viewing', ['user' => $viewers[$conversation->id]['user']->getFullName()]) }}@endif"><div>
+                                <div class="viewer-badge @if (!empty($viewers[$conversation->id]['replying'])) viewer-replying @endif" data-toggle="tooltip" data-html="true" title="{{ implode('<br/>', array_map(function ($viewer) { return e(__($viewer['replying'] ? ':user is replying' : ':user is viewing', ['user' => $viewer['user']->getFullName()])); }, $viewers[$conversation->id]['users'])) }}"><div>
                             @endif</td>@else<td class="conv-current"></td>@endif
                     @if (empty($no_checkboxes))
                         <td class="conv-cb">
@@ -145,20 +180,27 @@
                     @endif
                     @if (empty($no_customer))
                         <td class="conv-customer">
-                            <a href="{{ $conversation->url() }}" @if (!empty($params['target_blank'])) target="_blank" @endif title="{{ $conversation->customer_email }}">
-                                @if ($conversation->customer_id && $conversation->customer){{ $conversation->customer->getFullName(true)}}@endif&nbsp;@if ($conversation->threads_count > 1)<span class="conv-counter">{{ $conversation->threads_count }}</span>@endif
+                            @php
+                                $customer_name = ($conversation->customer_id && $conversation->customer) ? $conversation->customer->getFullName(true) : '';
+                                $avatar = \Helper::getAvatarData($customer_name, $conversation->customer_email);
+                            @endphp
+                            <a href="{{ $conversation->url() }}" @if ($target_blank) target="_blank" @endif title="{{ $conversation->customer_email }}">
+                                @if ($avatar)<span class="conv-customer-avatar c{{ $avatar['color'] }}" aria-hidden="true">{{ $avatar['initials'] }}</span>@endif
+                                <span class="conv-customer-text">
+                                <span class="conv-customer-line"><span class="conv-customer-name">{{ $customer_name }}&nbsp;</span>@if ($conversation->threads_count > 1)<span class="conv-counter">{{ $conversation->threads_count }}</span>@endif</span>
                                 @if ($conversation->user_id)
                                     <small class="conv-owner-mobile text-help">
                                         {{ ($assignee = $conversation->user) ? $assignee->getFullName() : '' }} <small class="glyphicon glyphicon-user"></small>
                                     </small>
                                 @endif
                                 <span class="conv-email">{{ $conversation->customer_email }}</span>
+                                </span>
                             </a>
                         </td>
                     @else
                         {{-- Displayed in customer conversation history --}}
                         <td class="conv-customer conv-owner-mobile">
-                            <a href="{{ $conversation->url() }}" class="help-link" @if (!empty($params['target_blank'])) target="_blank" @endif>
+                            <a href="{{ $conversation->url() }}" class="help-link" @if ($target_blank) target="_blank" @endif>
                                 <small class="glyphicon glyphicon-envelope"></small> 
                                 @if ($conversation->user_id)
                                      <small>&nbsp;<i class="glyphicon glyphicon-user"></i> {{ ($assignee = $conversation->user) ? $assignee->getFullName() : '' }}</small> 
@@ -167,7 +209,7 @@
                         </td>
                     @endif
                     <td class="conv-attachment">
-                        <i class="glyphicon conv-star @if ($conversation->isStarredByUser()) glyphicon-star @else glyphicon-star-empty @endif" title="@if ($conversation->isStarredByUser()){{ __("Unstar Conversation") }}@else{{ __("Star Conversation") }}@endif"></i>
+                        <i role="button" tabindex="0" class="glyphicon conv-star @if ($conversation->isStarredByUser()) glyphicon-star @else glyphicon-star-empty @endif" title="@if ($conversation->isStarredByUser()){{ __("Unstar Conversation") }}@else{{ __("Star Conversation") }}@endif"></i>
                         
                         @if ($conversation->has_attachments)
                             <i class="glyphicon glyphicon-paperclip"></i>
@@ -176,7 +218,7 @@
                         @endif
                     </td>
                     <td class="conv-subject">
-                        <a href="{{ $conversation->url() }}" title="{{ __('View conversation') }}" @if (!empty(request()->x_embed) || !empty($params['target_blank'])) target="_blank"@endif>
+                        <a href="{{ $conversation->url() }}" title="{{ __('View conversation') }}" @if (!empty(request()->x_embed) || $target_blank) target="_blank"@endif>
                             <span class="conv-fader"></span>
                             <p>
                                 @if ($conversation->has_attachments)
@@ -188,27 +230,30 @@
                                 @if ($conversation->isCustom())
                                     <i class="glyphicon glyphicon-comment"></i>
                                 @endif
-                                @include('conversations/partials/badges'){{ '' }}@if ($conversation->isChat() && $conversation->getChannelName())<span class="fs-tag pull-left"><span class="fs-tag-name"><small class="glyphicon glyphicon-phone"></small> {{ $conversation->getChannelName() }}</span></span>@endif{{ '' }}@action('conversations_table.before_subject', $conversation){{ $conversation->getSubject() }}@action('conversations_table.after_subject', $conversation)
+                                @include('conversations/partials/badges'){{ '' }}@include('conversations/partials/priority_tag', ['conversation' => $conversation]){{ '' }}@action('conversations_table.before_channel_tag', $conversation){{ '' }}@if ($conversation->isChat() && $conversation->getChannelName())<span class="fs-tag pull-left"><span class="fs-tag-name"><small class="glyphicon glyphicon-phone"></small> {{ $conversation->getChannelName() }}</span></span>@endif{{ '' }}@action('conversations_table.before_subject', $conversation){{ $conversation->getSubject() }}@action('conversations_table.after_subject', $conversation)
                             </p>
                             <p class="conv-preview">@action('conversations_table.preview_prepend', $conversation)@if (!empty($params['show_mailbox']))[{{ $conversation->mailbox_cached->name }}]<br/>@endif{{ '' }}@if ($conversation->preview){{ $conversation->preview }}@else&nbsp;@endif</p>
                         </a>
                     </td>
                     <td class="conv-thread-count">
-                        <i class="glyphicon conv-star @if ($conversation->isStarredByUser()) glyphicon-star @else glyphicon-star-empty @endif" title="@if ($conversation->isStarredByUser()){{ __("Unstar Conversation") }}@else{{ __("Star Conversation") }}@endif"></i>
+                        <i role="button" tabindex="0" class="glyphicon conv-star @if ($conversation->isStarredByUser()) glyphicon-star @else glyphicon-star-empty @endif" title="@if ($conversation->isStarredByUser()){{ __("Unstar Conversation") }}@else{{ __("Star Conversation") }}@endif"></i>
 
                         {{--<a href="{{ $conversation->url() }}" title="{{ __('View conversation') }}">@if ($conversation->threads_count <= 1)&nbsp;@else<span>{{ $conversation->threads_count }}</span>@endif</a>--}}
                     </td>
                     @if ($show_assigned)
                         <td class="conv-owner">
-                            @if ($conversation->user_id)<a href="{{ $conversation->url() }}" title="{{ __('View conversation') }}" @if (!empty($params['target_blank'])) target="_blank" @endif> {{ ($assignee = $conversation->user) ? $assignee->getFullName() : '' }} </a>@else &nbsp;@endif
+                            @if ($conversation->user_id)<a href="{{ $conversation->url() }}" title="{{ __('View conversation') }}" @if ($target_blank) target="_blank" @endif> {{ ($assignee = $conversation->user) ? $assignee->getFullName() : '' }} </a>@else &nbsp;@endif
                         </td>
                     @endif
                     @action('conversations_table.td_before_conv_number', $conversation)
                     <td class="conv-number">
-                        <a href="{{ $conversation->url() }}" title="{{ __('View conversation') }}" @if (!empty($params['target_blank'])) target="_blank" @endif><i>#</i>{{ $conversation->number }}</a>
+                        <a href="{{ $conversation->url() }}" title="{{ __('View conversation') }}" @if ($target_blank) target="_blank" @endif><i>#</i>{{ $conversation->number }}</a>
                     </td>
                     <td class="conv-date">
-                        @php $conv_waiting_since = $conversation->getWaitingSince($folder); @endphp<a href="{{ $conversation->url() }}" @if (!in_array($folder->type, [App\Folder::TYPE_CLOSED, App\Folder::TYPE_DRAFTS, App\Folder::TYPE_DELETED]))@php $conv_date_title = $conversation->getDateTitle(); @endphp aria-label="{{ $conv_waiting_since }}" aria-description="{{ $conv_date_title }}" data-toggle="tooltip" data-html="true" data-placement="left" title="{{ $conv_date_title }}"@else title="{{ __('View conversation') }}" @endif @if (!empty($params['target_blank'])) target="_blank" @endif>{{ $conv_waiting_since }}</a>
+                        @php $conv_waiting_since = $conversation->getWaitingSince($folder); @endphp<a href="{{ $conversation->url() }}" @if ($conversation->getPriorityListColor()) style="color: {{ $conversation->getPriorityListColor() }};" @endif @if (!in_array($folder->type, [App\Folder::TYPE_CLOSED, App\Folder::TYPE_DRAFTS, App\Folder::TYPE_DELETED]))@php $conv_date_title = $conversation->getDateTitle(); @endphp aria-label="{{ $conv_waiting_since }}" aria-description="{{ $conv_date_title }}" data-toggle="tooltip" data-html="true" data-placement="left" title="{{ $conv_date_title }}"@else title="{{ __('View conversation') }}" @endif @if ($target_blank) target="_blank" @endif>{{ $conv_waiting_since }}</a>
+                        @if ($conv_date_actor)
+                            <div class="conv-date-actor" title="{{ $conv_date_actor->getFullName() }}">{{ $conv_date_actor->getFullName() }}</div>
+                        @endif
                     </td>
                 </tr>
                 @action('conversations_table.after_row', $conversation, $columns, $col_counter)
@@ -219,10 +264,10 @@
                 <tr>
                     <td class="conv-totals" colspan="{{ $col_counter-3 }}">
                         @if ($conversations->total())
-                            {!! __safe_raw_html(':count conversations', ['count' => '<strong>'.$conversations->total().'</strong>']) !!}&nbsp;|&nbsp; 
+                            {!! __safe_raw_html(':count conversations', ['count' => '<strong>'.$conversations->total().'</strong>']) !!}&nbsp;·&nbsp; 
                         @endif
-                        @if (isset($folder->active_count) && !$folder->isIndirect())
-                            <strong>{{ $folder->getActiveCount() }}</strong> {{ __('active') }}&nbsp;|&nbsp; 
+                        @if ($active_count)
+                            <strong>{{ $active_count }}</strong> {{ __('active') }}&nbsp;·&nbsp; 
                         @endif
                         @if ($conversations)
                             <strong>{{ $conversations->firstItem() }}</strong>-<strong>{{ $conversations->lastItem() }}</strong>

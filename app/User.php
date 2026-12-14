@@ -37,6 +37,8 @@ class User extends Authenticatable
 
     const DEFAULT_TIMEZONE = 'UTC';
 
+    const INVITE_HASH_LENGTH = 60;
+
     /**
      * Roles.
      */
@@ -57,6 +59,11 @@ class User extends Authenticatable
     /**
      * Statuses.
      */
+    // "Spread the Word" dialog settings.
+    const META_SPREAD_THE_WORD_SHOWN = 'stw';
+    const SPREAD_THE_WORD_MIN_DAYS = 7;
+    const SPREAD_THE_WORD_MIN_REPLIES = 10;
+
     const STATUS_ACTIVE = 1;
     const STATUS_DISABLED = 2;
     const STATUS_DELETED = 3;
@@ -80,7 +87,9 @@ class User extends Authenticatable
     const TIME_FORMAT_24 = 2;
 
     /**
-     * Global user permissions.
+     * User permissions.
+     * Core permissions have IDs below 100.
+     * Permissions in custom modules should use string IDs: "modulealias.permission"
      */
     const PERM_DELETE_CONVERSATIONS = 1;
     const PERM_EDIT_CONVERSATIONS   = 2;
@@ -88,6 +97,7 @@ class User extends Authenticatable
     const PERM_EDIT_TAGS            = 4;
     const PERM_EDIT_CUSTOM_FOLDERS  = 5;
     const PERM_EDIT_USERS           = 10;
+    const PERM_ONLY_ASSIGNED_TICKETS = 11;
 
     public static $user_permissions = [
         self::PERM_DELETE_CONVERSATIONS,
@@ -100,6 +110,7 @@ class User extends Authenticatable
 
     const WEBSITE_NOTIFICATIONS_PAGE_SIZE = 25;
     const WEBSITE_NOTIFICATIONS_PAGE_PARAM = 'wp_page';
+    const WEBSITE_NOTIFICATIONS_CACHE_MINUTES = 60;
 
     /**
      * The attributes that are not mass assignable.
@@ -114,7 +125,7 @@ class User extends Authenticatable
      * @var array
      */
     protected $hidden = [
-        'password', 'remember_token',
+        'password', 'remember_token', 'meta',
     ];
 
     /**
@@ -126,6 +137,7 @@ class User extends Authenticatable
 
     protected $casts = [
         'permissions' => 'array',
+        'meta' => 'array',
     ];
     
     public function __construct(array $attributes = array())
@@ -221,13 +233,125 @@ class User extends Authenticatable
     }
 
     /**
+     * Get all user meta values as array.
+     *
+     * @return array
+     */
+    public function getMetas()
+    {
+        return is_array($this->meta) ? $this->meta : [];
+    }
+
+    /**
+     * Set all user meta values (the user is not saved).
+     *
+     * @param array $data
+     */
+    public function setMetas($data)
+    {
+        $this->meta = $data;
+    }
+
+    /**
+     * Get user meta value.
+     *
+     * @param string $key
+     * @param mixed  $default
+     *
+     * @return mixed
+     */
+    public function getMeta($key, $default = null)
+    {
+        $metas = $this->getMetas();
+
+        if (isset($metas[$key])) {
+            return $metas[$key];
+        } else {
+            return $default;
+        }
+    }
+
+    /**
+     * Set user meta value (the user is not saved).
+     *
+     * @param string $key
+     * @param mixed  $value
+     */
+    public function setMeta($key, $value)
+    {
+        $metas = $this->getMetas();
+        $metas[$key] = $value;
+        $this->setMetas($metas);
+    }
+
+    /**
+     * Check if "Spread the Word" dialog should be shown to the user.
+     *
+     * The dialog is shown only once to an administrator who has been using
+     * the app for a while: the account is old enough and the user has sent
+     * enough replies to customers.
+     *
+     * @return bool
+     */
+    public function shouldShowSpreadTheWordDialog()
+    {
+        if (!config('app.show_spread_the_word_dialog')) {
+            return false;
+        }
+
+        if (!$this->isAdmin()) {
+            return false;
+        }
+
+        if (\Helper::isInApp()) {
+            return false;
+        }
+
+        // The dialog has already been shown.
+        if ($this->getMeta(self::META_SPREAD_THE_WORD_SHOWN)) {
+            return false;
+        }
+
+        // The account is too new.
+        if (!$this->created_at
+            || $this->created_at->gt(Carbon::now()->subDays(self::SPREAD_THE_WORD_MIN_DAYS))
+        ) {
+            return false;
+        }
+
+        if ($this->created_at->lt(Carbon::now()->subDays(50))) {
+            return true;
+        }
+
+        // Not enough replies sent. Fetch only the needed number of IDs
+        // (uses the [created_by_user_id, created_at] index).
+        $replies_count = Thread::where('created_by_user_id', $this->id)
+            ->where('type', Thread::TYPE_MESSAGE)
+            ->where('state', Thread::STATE_PUBLISHED)
+            ->take(self::SPREAD_THE_WORD_MIN_REPLIES)
+            ->pluck('id')
+            ->count();
+
+        return $replies_count >= self::SPREAD_THE_WORD_MIN_REPLIES;
+    }
+
+    /**
+     * Remember that "Spread the Word" dialog has been shown to the user.
+     */
+    public function markSpreadTheWordDialogShown()
+    {
+        $this->setMeta(self::META_SPREAD_THE_WORD_SHOWN, Carbon::now()->timestamp);
+        $this->save();
+    }
+
+    /**
      * Get user full name.
      *
      * @return string
      */
     public function getFullName()
     {
-        return \Eventy::filter('user.full_name', $this->first_name.' '.$this->last_name, $this);
+        return \Eventy::filter('user.full_name', trim($this->first_name.' '.$this->last_name), $this);
     }
 
     /**
@@ -257,6 +381,8 @@ class User extends Authenticatable
             } else {
                 $mailboxes = $this->mailboxes;
             }
+            // Exclude archived mailboxes.
+            $mailboxes = Mailbox::excludeArchived($mailboxes);
         }
 
         return $mailboxes->sortBy('name');
@@ -283,10 +409,17 @@ class User extends Authenticatable
                         });
         }
         if ($cache) {
-            return $query->rememberForever()->get();
+            $mailboxes = $query->rememberForever()->get();
         } else {
-            return $query->get();
+            $mailboxes = $query->get();
         }
+
+        if (!$this->isAdmin()) {
+            // Exclude archived mailboxes.
+            $mailboxes = Mailbox::excludeArchived($mailboxes);
+        }
+
+        return $mailboxes;
     }
 
     public function mailboxesSettings($cache = true)
@@ -321,12 +454,23 @@ class User extends Authenticatable
         if ($this->isAdmin()) {
             return Mailbox::pluck('id')->toArray();
         } else {
-            return $this->mailboxes()->pluck('mailboxes.id')->toArray();
+            $mailboxes = $this->mailboxes()->pluck('mailboxes.meta', 'mailboxes.id');
+            // Exclude archived mailboxes.
+            return $mailboxes->filter(function ($meta) {
+                $meta = json_decode($meta ?? '', true);
+                if (!isset($meta[Mailbox::META_STATE])) {
+                    return true;
+                }
+                return $meta[Mailbox::META_STATE] == Mailbox::STATE_ACTIVE;
+            })->keys()->toArray();
         }
     }
 
     public function hasAccessToMailbox($mailbox_id)
     {
+        if ($this->isAdmin()) {
+            return true;
+        }
         $ids = $this->mailboxesIdsCanView();
         return in_array($mailbox_id, $ids);
     }
@@ -352,37 +496,47 @@ class User extends Authenticatable
     /**
      * Check to see if the user can manage a specific mailbox
      */
-    public function canManageMailbox($mailbox_id)
+    public function canManageMailbox($mailbox)
     {
         if ($this->isAdmin()) {
             return true;
         } else {
             //$mailbox = $this->mailboxesCanViewWithSettings(true)->where('id', $mailbox_id)->first();
-            $mailbox = $this->mailboxesSettings()->where('mailbox_id', $mailbox_id)->first();
-            if ($mailbox && !empty(json_decode($mailbox->access ?? ''))) {
-                return true;
+            $mailbox_settings = $this->mailboxesSettings()->where('mailbox_id', $mailbox->id)->first();
+            if ($mailbox_settings) {
+                if ($mailbox->isArchived()) {
+                    return false;
+                }
+                if (!empty(json_decode($mailbox_settings->access ?? ''))) {
+                    return true;
+                }
             }
         }
+
+        return false;
     }
 
     /**
      * Main function to check if user has some exta access permission
      * for a given mailbox.
+     *
+     * $perm can be a single value or an array.
      */
     public function hasManageMailboxPermission($mailbox_id, $perm)
     {
-        // Experimental feature.
+        // User can see only assigned conversations.
         // This option does not affect admin users.
         if ($perm == Mailbox::ACCESS_PERM_ASSIGNED) {
             if ($this->isAdmin()) {
                 return false;
             } else {
-                $show_only_assigned_conversations = config('app.show_only_assigned_conversations') ?? '';
+                return $this->hasPermission(self::PERM_ONLY_ASSIGNED_TICKETS);
+                /*$show_only_assigned_conversations = config('app.show_only_assigned_conversations') ?? '';
                 if (in_array($this->id, explode(',', $show_only_assigned_conversations))) {
                     return true;
                 } else {
                     return false;
-                }
+                }*/
             }
         }
 
@@ -391,8 +545,21 @@ class User extends Authenticatable
         } else {
             //$mailbox = $this->mailboxesCanViewWithSettings(true)->where('id', $mailbox_id)->first();
             $mailbox = $this->mailboxesSettings()->where('mailbox_id', $mailbox_id)->first();
-            if ($mailbox && !empty($mailbox->access) && in_array($perm, json_decode($mailbox->access))) {
-                return true;
+
+            if ($mailbox && !empty($mailbox->access)) {
+                $mailbox_access = json_decode($mailbox->access);
+
+                if (!is_array($perm)) {
+                    return in_array($perm, $mailbox_access);
+                } else {
+                    // Check if any of permissions is included in mailbox access.
+                    foreach ($perm as $perm_value) {
+                        if (in_array($perm_value, $mailbox_access)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
             } else {
                 return false;
             }
@@ -422,7 +589,7 @@ class User extends Authenticatable
     public function isDummyPassword()
     {
         $decrypted_password = \Helper::decrypt($this->password);
-        return preg_match("#^dummy_#", $decrypted_password);
+        return preg_match("#^dummy_#", $this->password) || preg_match("#^dummy_#", $decrypted_password);
         //return Hash::check($this->getDummyPassword(), $this->password);
     }
 
@@ -651,6 +818,7 @@ class User extends Authenticatable
             self::PERM_EDIT_TAGS            => __('Users are allowed to manage tags'),
             self::PERM_EDIT_CUSTOM_FOLDERS  => __('Users are allowed to manage custom folders'),
             self::PERM_EDIT_USERS           => __('Users are allowed to manage users'),
+            self::PERM_ONLY_ASSIGNED_TICKETS => __('User can see only assigned conversations'),
         ];
 
         if (!empty($user_permission_names[$user_permission])) {
@@ -687,11 +855,11 @@ class User extends Authenticatable
         if ($this->invite_state == self::INVITE_STATE_ACTIVATED) {
             return false;
         }
-        // We are using remember_token as a hash for invite
-        if (!$this->invite_hash) {
-            $this->setInviteHash();
-            $this->save();
-        }
+        // Rotate the invite hash on every send, so that links from
+        // previously sent invitations stop working.
+        // We are using remember_token as a hash for invite.
+        $this->setInviteHash();
+        $this->save();
 
         try {
             \App\Misc\Mail::setSystemMailDriver();
@@ -754,7 +922,7 @@ class User extends Authenticatable
      */
     public function setInviteHash()
     {
-        $this->invite_hash = Str::random(60);
+        $this->invite_hash = Str::random(self::INVITE_HASH_LENGTH);
     }
 
     /**
@@ -824,11 +992,15 @@ class User extends Authenticatable
             // Get from cache
             $user = $this;
 
-            return \Cache::rememberForever('user_web_notifications_'.$user->id, function () use ($user) {
+            // The cache contains rendered HTML which depends on the access of the user
+            // to the conversations. It is cleared explicitly whenever the access may change
+            // (see clearWebsiteNotificationsCacheForUsers() callers), the TTL is a safety net
+            // for access changes made by third-party code.
+            return \Cache::remember('user_web_notifications_'.$user->id, self::WEBSITE_NOTIFICATIONS_CACHE_MINUTES, function () use ($user) {
                 $notifications = $user->getWebsiteNotifications();
 
                 $info = [
-                    'data'          => WebsiteNotification::fetchNotificationsData($notifications),
+                    'data'          => WebsiteNotification::fetchNotificationsData($notifications, $this),
                     'notifications' => $notifications,
                     'unread_count'  => $user->unreadNotifications()->count(),
                 ];
@@ -841,7 +1013,7 @@ class User extends Authenticatable
             $notifications = $this->getWebsiteNotifications();
 
             $info = [
-                'data'          => WebsiteNotification::fetchNotificationsData($notifications),
+                'data'          => WebsiteNotification::fetchNotificationsData($notifications, $this),
                 'notifications' => $notifications,
                 'unread_count'  => $this->unreadNotifications()->count(),
             ];
@@ -853,6 +1025,25 @@ class User extends Authenticatable
     public function clearWebsiteNotificationsCache()
     {
         \Cache::forget('user_web_notifications_'.$this->id);
+    }
+
+    /**
+     * Clear website notifications cache of several users.
+     * Must be called when access of the users to conversations may change
+     * (mailbox access revoked, role or permissions changed, etc).
+     *
+     * @param array|\Illuminate\Support\Collection $user_ids
+     */
+    public static function clearWebsiteNotificationsCacheForUsers($user_ids)
+    {
+        if ($user_ids instanceof \Illuminate\Support\Collection) {
+            $user_ids = $user_ids->all();
+        }
+        foreach (array_unique((array) $user_ids) as $user_id) {
+            if ($user_id) {
+                \Cache::forget('user_web_notifications_'.$user_id);
+            }
+        }
     }
 
     public function getPhotoUrl($default_if_empty = true)
@@ -891,7 +1082,8 @@ class User extends Authenticatable
         }
 
         $file_name = md5(Hash::make($this->id)).'.jpg';
-        $dest_path = Storage::path(self::PHOTO_DIRECTORY.DIRECTORY_SEPARATOR.$file_name);
+        $storage_path = self::PHOTO_DIRECTORY.DIRECTORY_SEPARATOR.$file_name;
+        $dest_path = Storage::disk('local')->path($storage_path);
 
         $dest_dir = pathinfo($dest_path, PATHINFO_DIRNAME);
         if (!file_exists($dest_dir)) {
@@ -908,6 +1100,8 @@ class User extends Authenticatable
         //     User::PHOTO_DIRECTORY, !Hash::make($user->id).'.jpg'
         // );
 
+        $file_name = \Eventy::filter('user.save_photo', $file_name, $this, $dest_path, $storage_path);
+
         return $file_name;
     }
 
@@ -920,6 +1114,34 @@ class User extends Authenticatable
             Storage::delete(self::PHOTO_DIRECTORY.DIRECTORY_SEPARATOR.$this->photo_url);
         }
         $this->photo_url = '';
+    }
+
+    public function addPermission($permission_id, $save = true)
+    {
+        $permissions = $this->permissions;
+
+        $permissions[$permission_id] = 1;
+
+        $this->permissions = $permissions;
+
+        if ($save) {
+            $this->save();
+        }
+    }
+
+    public function removePermission($permission_id, $save = true)
+    {
+        $permissions = $this->permissions;
+
+        if (isset($permissions[$permission_id])) {
+            unset($permissions[$permission_id]);
+        }
+
+        $this->permissions = $permissions;
+
+        if ($save) {
+            $this->save();
+        }
     }
 
     public function hasPermission($permission, $check_own_permissions = true)
@@ -970,7 +1192,10 @@ class User extends Authenticatable
      */
     public static function getSuperAdmin()
     {
-        return self::nonDeleted()->where('role', self::ROLE_ADMIN)->first();
+        return self::nonDeleted()
+            ->where('role', self::ROLE_ADMIN)
+            ->orderBy('id')
+            ->first();
     }
 
     /**
@@ -1158,10 +1383,21 @@ class User extends Authenticatable
         }
     }
 
+    /**
+     * Get the secret used to sign mobile app auth tokens.
+     * The remember token is a part of the key, so the auth tokens
+     * are revoked when the remember token is cycled (user logout,
+     * "Logout all users" tool), in addition to a password change.
+     */
+    public function getAuthTokenKey()
+    {
+        return config('app.key').$this->password.$this->remember_token;
+    }
+
     public function getAuthToken()
     {
         $expiry = time()+2592000;
-        $hash = hash_hmac('sha256', $this->id.':'.$expiry, config('app.key').$this->password);
+        $hash = hash_hmac('sha256', $this->id.':'.$expiry, $this->getAuthTokenKey());
 
         return urlencode(base64_encode($this->id.':'.$expiry.':'.$hash));
     }
@@ -1283,7 +1519,7 @@ class User extends Authenticatable
 
     public function canSeeOnlyAssignedConversations()
     {
-        return $this->hasManageMailboxPermission(0, Mailbox::ACCESS_PERM_ASSIGNED);
+        return !$this->isAdmin() && $this->hasManageMailboxPermission(0, Mailbox::ACCESS_PERM_ASSIGNED);
     }
 
     public function deleteUser($auth_user, $assign_user)
@@ -1366,6 +1602,7 @@ class User extends Authenticatable
         // Disconnect user from mailboxes.
         $this->mailboxes()->sync([]);
         $this->folders()->delete();
+        $this->clearWebsiteNotificationsCache();
 
         $this->status = \App\User::STATUS_DELETED;
         // Update email.

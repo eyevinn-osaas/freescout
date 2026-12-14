@@ -25,7 +25,7 @@ class ThreadObserver
         $use_mail_date_on_fetching = config('app.use_mail_date_on_fetching');
 
         if ($use_mail_date_on_fetching) {
-            $now = $thread->created_at;
+            $now = $thread->created_at->format('Y-m-d H:i:s');
         } else {
             $now = date('Y-m-d H:i:s');
         }
@@ -47,7 +47,9 @@ class ThreadObserver
         ) {
             // $conversation->cc = $thread->cc;
             // $conversation->bcc = $thread->bcc;
-            $conversation->last_reply_at = $now;
+
+            $conversation->setLastReplyAt($now, $thread->source_via);
+            // "last_reply_from" may be already set at this stage (by FetchEmails for example).
             $conversation->last_reply_from = $thread->source_via;
         }
         if ($conversation->source_via == Conversation::PERSON_CUSTOMER) {

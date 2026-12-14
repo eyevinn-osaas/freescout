@@ -1,6 +1,6 @@
 @extends('layouts.app')
 
-@section('title', __('Logs'))
+@section('title_full', __('Logs').' - '.App\ActivityLog::getLogTitle($current_name))
 
 @section('sidebar')
     @include('partials/sidebar_menu_toggle')
@@ -41,12 +41,23 @@
                         @foreach ($cols as $col)
                             <td class="break-words">
                                 @if (isset($row[$col]))
+                                    @php
+                                        if ($col == 'conversation' && preg_match("/^#[0-9]+\-([0-9]+)$/", $row[$col], $m)) {
+                                            $thread_id = $m[1] ?? '';
+                                            if ($thread_id) {
+                                                $row[$col] = App\Thread::find($thread_id) ?: $row[$col];
+                                            }
+                                        }
+                                        if ($col == 'thread') {
+                                            $row[$col] = App\Thread::find($row[$col]) ?: $row[$col];
+                                        }
+                                    @endphp
                                     @if ($col == 'user' || $col == 'customer')
                                         <a href="{{ $row[$col]->url() }}">{{ $row[$col]->getFullName(true) }}</a>
                                     @elseif ($col == 'date')
                                         {{  App\User::dateFormat(new Illuminate\Support\Carbon($row[$col]), 'M j, H:i:s') }}
                                     @elseif (is_object($row[$col]) && get_class($row[$col]) == 'App\Thread')
-                                        <a href="{{ route('conversations.view', ['id' => $row[$col]->conversation_id]) }}#thread-{{ $row[$col]->id }}" target="_blank">#{{ $row[$col]->conversation->number }}</a>
+                                        <a href="{{ route('conversations.view', ['id' => $row[$col]->conversation_id]) }}#thread-{{ $row[$col]->id }}">#{{ $row[$col]->conversation->number }}</a>
                                     @else
                                         {{ $row[$col] }}
                                     @endif

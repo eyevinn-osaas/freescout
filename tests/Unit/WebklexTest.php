@@ -157,4 +157,35 @@ class WebklexTest extends FixtureWebklexMessage {
 
         self::assertStringEndsWith("※ アマゾン 配送部", $message->getTextBody());
     }
+
+    // Read email containing only text body.
+    // https://github.com/freescout-help-desk/freescout/issues/5624
+    public function testPlainBodyRead() {
+        $message = $this->getFixture("message-6.eml");
+
+        self::assertStringContainsString("7200", $message->getTextBody() ?? '');
+        self::assertStringNotContainsString('7200', $message->getHtmlBody() ?? '');
+    }
+
+    // https://github.com/freescout-help-desk/freescout/pull/5659
+    public function testFromToCc() {
+        $message = $this->getFixture("message-7.eml");
+
+        self::assertSame('Smith, John', $message->getFrom()[0]->personal);
+        self::assertSame('Company Test', $message->getTo()[0]->personal);
+        self::assertSame('Test', $message->getCc()[0]->personal);
+    }
+
+
+    /**
+     * Single-part message sent by HCL Notes: the "name" parameter of the X-KeepSent header
+     * must not turn the HTML body into an attachment named "$KeepSent".
+     */
+    public function testXKeepSentHeader() {
+        $message = $this->getFixture("issue-hcl-notes-keepsent.eml");
+
+        self::assertSame(0, $message->getAttachments()->count());
+        self::assertTrue($message->hasHTMLBody());
+        self::assertStringContainsString("Hello from HCL Notes", $message->getHTMLBody());
+    }
 }

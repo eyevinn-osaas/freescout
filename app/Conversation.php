@@ -14,6 +14,7 @@ use App\Events\UserReplied;
 use App\Events\ConversationStatusChanged;
 use App\Events\ConversationUserChanged;
 use App\Events\ConversationCustomerChanged;
+use App\Events\UserMovedConversation;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Input;
 use Watson\Rememberable\Rememberable;
@@ -78,7 +79,8 @@ class Conversation extends Model
     const STATUS_PENDING = 2;
     const STATUS_CLOSED = 3;
     const STATUS_SPAM = 4;
-    // Not used
+    // Not used in conversations.
+    const STATUS_NOCHANGE = 6;
     //const STATUS_OPEN = 5;
 
     public static $statuses = [
@@ -88,12 +90,19 @@ class Conversation extends Model
         self::STATUS_SPAM    => 'spam',
         //self::STATUS_OPEN => 'open',
     ];
+    
+    public static $standard_statuses = [];
+
+    // Just to improve performance.
+    public static $status_names = [];
+
+    public static $get_status_callbacks = [];
 
     /**
      * https://glyphicons.bootstrapcheatsheets.com/.
      */
     public static $status_icons = [
-        self::STATUS_ACTIVE  => 'flag',
+        self::STATUS_ACTIVE  => 'flash',
         self::STATUS_PENDING => 'ok',
         self::STATUS_CLOSED  => 'lock',
         self::STATUS_SPAM    => 'ban-circle',
@@ -170,6 +179,7 @@ class Conversation extends Model
         'mailbox',
         'status',
         'state',
+        'priority',
         'subject',
         'attachments',
         'type',
@@ -179,6 +189,7 @@ class Conversation extends Model
         'id',
         'after',
         'before',
+        'company',
         //'between',
         //'on',
     ];
@@ -193,6 +204,11 @@ class Conversation extends Model
      * Default size of the conversations table.
      */
     const DEFAULT_LIST_SIZE = 50;
+
+    /**
+     * Default size of the conversations list.
+     */
+    const CONV_LIST_SIZE = 15;
 
     /**
      * Default size of the chats list.
@@ -469,6 +485,50 @@ class Conversation extends Model
     }
 
     /**
+     * When "waiting_since_as_first_unanswered_customer_message" mode is enabled,
+     * the $last_reply_at field does not store time of each customer reply,
+     * But "last_customer_reply_at" always stores the time of the last customer reply.
+     */
+    public function getLastCustomerReplyAt()
+    {
+        if ($this->last_customer_reply_at) {
+            return $this->last_customer_reply_at;
+        }
+
+        if ($this->last_reply_from == self::PERSON_CUSTOMER) {
+            return $this->last_reply_at;
+        } else {
+            // Undefined.
+            return null;
+        }
+    }
+
+    // Takes into account "app.waiting_since_as_first_unanswered_customer_message".
+    // And also also sets "last_customer_reply_at".
+    // $this->last_reply_from MUST store previous value.
+    public function setLastReplyAt($value, $new_last_reply_from)
+    {
+        if (\Helper::isCarbon($value)) {
+            $value = $date->format('Y-m-d H:i:s');
+        }
+        if (config('app.waiting_since_as_first_unanswered_customer_message')) {
+            // Treat Waiting Since column as "Time of the first unanswered customer message"
+            // instead of "Time of the last customer activity".
+            // https://github.com/freescout-help-desk/freescout/issues/5225
+            if ($this->last_reply_from != Conversation::PERSON_CUSTOMER) {
+                $this->last_reply_at = $value;
+            }
+        } else {
+            $this->last_reply_at = $value;
+        }
+
+        // "last_customer_reply_at" always stores the time of the last customer reply.
+        if ($new_last_reply_from == Conversation::PERSON_CUSTOMER) {
+            $this->last_customer_reply_at = $value;
+        }
+    }
+
+    /**
      * Set preview text.
      *
      * @param string $text
@@ -517,22 +577,22 @@ class Conversation extends Model
 
     public function isActive()
     {
-        return $this->status == self::STATUS_ACTIVE;
+        return $this->getMainStatus() == self::STATUS_ACTIVE;
     }
 
     public function isPending()
     {
-        return $this->status == self::STATUS_PENDING;
+        return $this->getMainStatus() == self::STATUS_PENDING;
     }
 
     public function isSpam()
     {
-        return $this->status == self::STATUS_SPAM;
+        return $this->getMainStatus() == self::STATUS_SPAM;
     }
 
     public function isClosed()
     {
-        return $this->status == self::STATUS_CLOSED;
+        return $this->getMainStatus() == self::STATUS_CLOSED;
     }
 
     public function isPublished()
@@ -544,7 +604,7 @@ class Conversation extends Model
     {
         return $this->state == self::STATE_DRAFT;
     }
-    
+
     /**
      * Get status name.
      *
@@ -556,7 +616,7 @@ class Conversation extends Model
     }
 
     /**
-     * Convert status code to name.
+     * Convert status ID to name.
      *
      * @param int $status
      *
@@ -564,31 +624,47 @@ class Conversation extends Model
      */
     public static function statusCodeToName($status)
     {
+        $name = '';
+
+        if (count(self::$get_status_callbacks)) {
+            $locale = app()->getLocale();
+
+            if (!empty(self::$status_names[$locale][$status])) {
+                return self::$status_names[$locale][$status];
+            }
+        }
+
         switch ($status) {
             case self::STATUS_ACTIVE:
-                return __('Active');
+                $name = __('Active');
                 break;
 
             case self::STATUS_PENDING:
-                return __('Pending');
+                $name = __('Pending');
                 break;
 
             case self::STATUS_CLOSED:
-                return __('Closed');
+                $name = __('Closed');
                 break;
 
             case self::STATUS_SPAM:
-                return __('Spam');
+                $name = __('Spam');
                 break;
 
             // case self::STATUS_OPEN:
-            //     return __('Open');
+            //     $name = __('Open');
             //     break;
 
-            default:
-                return '';
-                break;
+            //default:
+                //break;
         }
+
+        if (count(self::$get_status_callbacks)) {
+            $name = \Eventy::filter('conversation.status_name', $name, $status);
+            self::$status_names[$locale][$status] = $name;
+        }
+
+        return $name;
     }
 
     /**
@@ -619,13 +695,55 @@ class Conversation extends Model
         }
     }
 
-    public function getStatus()
+    public function getStatusAttribute($value)
     {
-        if (array_key_exists($this->status, self::$statuses)) {
-            return $this->status;
-        } else {
-            return self::STATUS_ACTIVE;
+        // Use custom callback for better performance.
+        //return \Eventy::filter('conversation.get_status', $value, $this);
+        if (count(self::$get_status_callbacks)) {
+            foreach (self::$get_status_callbacks as $callback) {
+                if (is_callable($callback)) {
+                    $value = $callback($value, $this);
+                }
+            }
         }
+        return $value;
+    }
+
+    public function setStatusAttribute($status)
+    {
+        $status = \Eventy::filter('conversation.set_status', $status, $this);
+
+        $this->attributes['status'] = $status;
+    }
+
+    // Get normalized status.
+    public function getMainStatus()
+    {
+        return self::toMainStatus($this->status);
+    }
+
+    public static function isStandardStatus($status)
+    {
+        return is_numeric($status) && (int)$status < 10;
+    }
+
+    public static function toMainStatus($status)
+    {
+        return (int)substr($status.'', 0, 1);
+    }
+
+    public static function compareStatus($status, $status_list)
+    {
+        if (is_array($status_list)) {
+            return in_array(self::toMainStatus($status), $status_list);
+        } else {
+            return self::toMainStatus($status) == (int)$status_list;
+        }
+    }
+
+    public function hasStatus($list)
+    {
+        return in_array($this->getMainStatus(), $list);
     }
 
     /**
@@ -638,15 +756,306 @@ class Conversation extends Model
         $now = date('Y-m-d H:i:s');
 
         $this->status = $status;
+
         if ($update_folder) {
             $this->updateFolder();
         }
         $this->user_updated_at = $now;
 
-        if ($user && $status == self::STATUS_CLOSED) {
+        if ($user && self::toMainStatus($status) == self::STATUS_CLOSED) {
             $this->closed_by_user_id = $user->id;
             $this->closed_at = $now;
         }
+    }
+
+    // Override self::$statuses.
+    public static function setStatuses($statuses)
+    {
+        self::$statuses = $statuses;
+    }
+
+    public static function getStatuses($exclude_ids = [])
+    {
+        $statuses = self::$statuses;
+        if (count($exclude_ids)) {
+            $statuses = array_diff_key($statuses, array_flip($exclude_ids));
+        }
+        return $statuses;
+    }
+
+    public static function getStandardStatuses()
+    {
+        return self::$standard_statuses ?: self::$statuses;
+    }
+
+    // Returns array of status ids as keys and names as values.
+    public static function getStatusesWithNames($exclude_ids = [])
+    {
+        $statuses = self::$statuses;
+        if (count($exclude_ids)) {
+            $statuses = array_diff_key($statuses, array_flip($exclude_ids));
+        }
+        foreach ($statuses as $status_id => $status_code) {
+            $statuses[$status_id] = self::statusCodeToName($status_id);
+        }
+        return $statuses;
+    }
+
+    /**
+     * Get priority levels configured in APP_PRIORITIES.
+     *
+     * @return array [level key => ['name' => string, 'color' => string|null]]
+     */
+    public static function getPriorityLevels()
+    {
+        static $cache = [];
+
+        $config = trim((string)config('app.priorities'));
+
+        if (isset($cache[$config])) {
+            return $cache[$config];
+        }
+
+        $levels = [];
+        foreach (explode(',', $config) as $item) {
+            $parts = explode(':', trim($item), 3);
+            $key = trim($parts[0]);
+            $name = isset($parts[1]) ? trim($parts[1]) : '';
+
+            if (!ctype_digit($key) || (int)$key < 1 || (int)$key > 255 || $name === '') {
+                continue;
+            }
+            $color = isset($parts[2]) ? ltrim(trim($parts[2]), '#') : '';
+            if (!preg_match('/^[0-9a-fA-F]{6}$/', $color)) {
+                $color = null;
+            }
+            $levels[(int)$key] = ['name' => $name, 'color' => $color];
+        }
+
+        if (!$levels) {
+            $levels = [
+                1 => ['name' => 'Low', 'color' => null],
+                2 => ['name' => 'Normal', 'color' => null],
+                3 => ['name' => 'High', 'color' => null],
+                4 => ['name' => 'Urgent', 'color' => null],
+            ];
+        }
+
+        $cache[$config] = $levels;
+
+        return $levels;
+    }
+
+    /**
+     * Get key of the default priority level.
+     */
+    public static function getPriorityDefault()
+    {
+        $levels = self::getPriorityLevels();
+        $default = (int)config('app.priority_default');
+
+        if (isset($levels[$default])) {
+            return $default;
+        }
+
+        reset($levels);
+
+        return (int)key($levels);
+    }
+
+    /**
+     * Get priority levels with translated names: [level key => name].
+     */
+    public static function getPrioritiesWithNames()
+    {
+        $result = [];
+        foreach (self::getPriorityLevels() as $key => $level) {
+            $result[$key] = __($level['name']);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Resolve a configured priority key or name.
+     */
+    public static function resolvePriority($value)
+    {
+        if (!is_string($value) && !is_int($value)) {
+            return null;
+        }
+
+        $value = trim((string)$value);
+        $levels = self::getPriorityLevels();
+        if (isset($levels[$value])) {
+            return (int)$value;
+        }
+
+        $name = mb_strtolower($value);
+        foreach ($levels as $key => $level) {
+            if (mb_strtolower($level['name']) === $name) {
+                return $key;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Get key of the conversation priority level.
+     * Conversations without priority (or with a level which does not exist anymore)
+     * have the default level.
+     */
+    public function getPriority()
+    {
+        $levels = self::getPriorityLevels();
+
+        if ($this->priority !== null && isset($levels[(int)$this->priority])) {
+            return (int)$this->priority;
+        }
+
+        return self::getPriorityDefault();
+    }
+
+    public function getPriorityName()
+    {
+        $levels = self::getPriorityLevels();
+
+        return __($levels[$this->getPriority()]['name']);
+    }
+
+    /**
+     * Get color of the priority level (hex without "#") or null.
+     */
+    public function getPriorityColor()
+    {
+        $levels = self::getPriorityLevels();
+
+        return $levels[$this->getPriority()]['color'];
+    }
+
+    /**
+     * Change conversation priority.
+     *
+     * @param int       $new_priority Key of the priority level.
+     * @param User|null $user         User who changes the priority.
+     *
+     * @return bool False if the level does not exist.
+     */
+    public function changePriority($new_priority, $user = null)
+    {
+        $levels = self::getPriorityLevels();
+        $new_priority = (int)$new_priority;
+
+        if (!isset($levels[$new_priority])) {
+            return false;
+        }
+
+        $prev_priority = $this->getPriority();
+
+        $this->priority = $new_priority;
+        $this->save();
+
+        if ($prev_priority != $new_priority) {
+            \Eventy::action('conversation.priority_changed', $this, $user, $prev_priority);
+        }
+
+        return true;
+    }
+
+    /**
+     * Add the priority condition to a query of conversations.
+     * Conversations without priority (and with a level which does not exist anymore) have the default level.
+     *
+     * @param \Illuminate\Database\Eloquent\Builder $query
+     * @param array $priorities Keys of the priority levels.
+     */
+    public static function addPriorityCondition($query, $priorities)
+    {
+        $levels = array_keys(self::getPriorityLevels());
+        $priorities = array_values(array_intersect(array_map('intval', $priorities), $levels));
+
+        // Unknown levels are ignored.
+        if (!$priorities) {
+            return;
+        }
+
+        $include_default = in_array(self::getPriorityDefault(), $priorities);
+
+        $query->where(function ($query) use ($priorities, $levels, $include_default) {
+            $query->whereIn('conversations.priority', $priorities);
+
+            if ($include_default) {
+                $query->orWhereNull('conversations.priority')
+                    ->orWhereNotIn('conversations.priority', $levels);
+            }
+        });
+    }
+
+    /**
+     * Inline style of a priority button: the color of the level as the background,
+     * a darker border and white text. Empty string if the level has no color.
+     *
+     * @param string|null $color Hex color without "#".
+     */
+    public static function getPriorityButtonStyle($color)
+    {
+        if (!preg_match('/^[0-9a-fA-F]{6}$/', (string)$color)) {
+            return '';
+        }
+
+        $border = sprintf(
+            '%02x%02x%02x',
+            (int)round(hexdec(substr($color, 0, 2)) * 0.9),
+            (int)round(hexdec(substr($color, 2, 2)) * 0.9),
+            (int)round(hexdec(substr($color, 4, 2)) * 0.9)
+        );
+
+        return 'background-color: #'.strtolower($color).'; border-color: #'.$border.'; color: #fff;';
+    }
+
+    /**
+     * Color of the date link in the conversations list: the color of the priority level.
+     * Empty if the priority is the default one or the level has no color.
+     *
+     * @return string CSS color (#rrggbb) or an empty string.
+     */
+    public function getPriorityListColor()
+    {
+        if ($this->getPriority() == self::getPriorityDefault()) {
+            return '';
+        }
+
+        $color = $this->getPriorityColor();
+
+        return $color ? '#'.$color : '';
+    }
+
+    public static function statusCode($status_id)
+    {
+        return self::$statuses[$status_id] ?? '';
+    }
+
+    public function getStatusIcon()
+    {
+        return self::$status_icons[$this->getMainStatus()].'';
+    }
+
+    public static function statusIcon($status)
+    {
+        //return \Eventy::filter('conversation.get_status_icon', self::$status_icons[$this->getStatus()], $this).'';
+        return self::$status_icons[self::toMainStatus($status)].'';
+    }
+
+    public function getStatusClass()
+    {
+        //return \Eventy::filter('conversation.get_status_class', self::$status_classes[$this->getStatus()], $this).'';
+        return self::$status_classes[$this->getMainStatus()].'';
+    }
+
+    public static function statusClass($status)
+    {
+        return self::$status_classes[self::toMainStatus($status)].'';
     }
 
     /**
@@ -677,6 +1086,22 @@ class Conversation extends Model
         }
     }
 
+    public static function addStatusCondition($query, $status_list, $table_name = 'conversations')
+    {
+        $query_changed = \Eventy::filter('conversations.query_status_in', false, $query, $status_list, $table_name);
+        if (!$query_changed) {
+            if (is_array($status_list)) {
+                if (count($status_list) == 1) {
+                    $query->where('conversations.status', $status_list[0]);
+                } else {
+                    $query->whereIn('conversations.status', $status_list);
+                }
+            } else {
+                $query->where('conversations.status', $status_list);
+            }
+        }
+    }
+
     /**
      * Get next active conversation.
      *
@@ -695,7 +1120,7 @@ class Conversation extends Model
         }
         //$query = self::where('folder_id', $folder->id)->where('id', '<>', $this->id);
         $query = self::getQueryByFolder($folder, \Auth::id())
-            ->where('id', '<>', $this->id);
+            ->where('conversations.id', '<>', $this->id);
 
         $query = \Eventy::filter('conversation.get_nearby_query', $query, $this, $mode, $folder);
 
@@ -800,9 +1225,9 @@ class Conversation extends Model
             $folder_type = Folder::TYPE_DRAFTS;
         } elseif ($this->state == self::STATE_DELETED) {
             $folder_type = Folder::TYPE_DELETED;
-        } elseif ($this->status == self::STATUS_SPAM) {
+        } elseif ($this->isSpam()) {
             $folder_type = Folder::TYPE_SPAM;
-        } elseif ($this->status == self::STATUS_CLOSED) {
+        } elseif ($this->isClosed()) {
             $folder_type = Folder::TYPE_CLOSED;
         } elseif ($this->user_id) {
             $folder_type = Folder::TYPE_ASSIGNED;
@@ -957,7 +1382,17 @@ class Conversation extends Model
      */
     public function getStatusColor()
     {
-        return self::$status_colors[$this->status];
+        return self::$status_colors[$this->getMainStatus()].'';
+    }
+
+    public function statusColor($status)
+    {
+        return self::$status_colors[self::toMainStatus($status)].'';
+    }
+
+    public static function statusName($status)
+    {
+        return self::statusCodeToName($status);
     }
 
     /**
@@ -1167,8 +1602,12 @@ class Conversation extends Model
                         $assignee_condition_applied = true;
                     }
                 } else {
-                    $query_conversations->where('user_id', '=', $user_id)
-                        ->orWhere('created_by_user_id', '=', $user_id);
+                    // Group the OR condition, otherwise it breaks folder scoping:
+                    // (folder AND user_id) OR created_by_user_id.
+                    $query_conversations->where(function ($q) use ($user_id) {
+                        $q->where('user_id', '=', $user_id)
+                            ->orWhere('created_by_user_id', '=', $user_id);
+                    });
                 }
             }
         }
@@ -1184,9 +1623,12 @@ class Conversation extends Model
      * Replace vars in signature.
      * `data` contains extra info which can be used to build signature.
      */
-    public function getSignatureProcessed($data = [], $escape = false)
+    public function getSignatureProcessed($data = [], $escape = false, $mailbox = null)
     {
-        $replaced_text = $this->replaceTextVars($this->mailbox->signature, $data, $escape);
+        if (!$mailbox) {
+            $mailbox = $this->mailbox;
+        }
+        $replaced_text = $this->replaceTextVars($mailbox->signature, $data, $escape);
 
         // https://github.com/freescout-helpdesk/freescout/security/advisories/GHSA-fffc-phh8-5h4v
         $replaced_text = \Helper::stripDangerousTags($replaced_text);
@@ -1279,7 +1721,7 @@ class Conversation extends Model
      */
     public function moveToMailbox($mailbox, $user)
     {
-        $prev_mailbox = $this->mailbox;
+        $prev_mailbox = clone $this->mailbox;
 
         // Make conversation Unassigned if current assignee does not have
         // access to the target mailbox.
@@ -1300,8 +1742,10 @@ class Conversation extends Model
             }
         }
 
-        // Remember original mailbox ID.
-        $this->setMeta('orig_mailbox_id', $this->mailbox_id);
+        // Remember original mailbox ID and do not overwrite it when moving again.
+        if (!$this->getMeta('orig_mailbox_id')) {
+            $this->setMeta('orig_mailbox_id', $this->mailbox_id);
+        }
         // We don't know how to replace $this->mailbox object.
         $this->mailbox_id = $mailbox->id;
         // Check assignee.
@@ -1347,6 +1791,8 @@ class Conversation extends Model
             'user_id'     => $this->user_id,
             'state'       => Thread::STATE_PUBLISHED,
             'action_type' => Thread::ACTION_TYPE_MOVED_FROM_MAILBOX,
+            // Store previous mailbox ID in action_data.
+            'action_data' => $prev_mailbox->id,
             'source_via'  => Thread::PERSON_USER,
             'source_type' => Thread::SOURCE_TYPE_WEB,
             'customer_id' => $this->customer_id,
@@ -1355,6 +1801,10 @@ class Conversation extends Model
         // Update counters.
         $prev_mailbox->updateFoldersCounters();
         $mailbox->updateFoldersCounters();
+
+        $this->load('mailbox');
+
+        event(new UserMovedConversation($this, /*$this->getLastReply(true),*/ $user->id, $prev_mailbox));
 
         \Eventy::action('conversation.moved', $this, $user, $prev_mailbox);
 
@@ -1370,11 +1820,33 @@ class Conversation extends Model
             return false;
         }
 
+        // Do not allow to merge drafts: threads moved into a draft
+        // are destroyed when the draft is discarded.
+        if ($this->isDraft() || $second_conversation->isDraft()) {
+            return false;
+        }
+
         // Move all threads from old to new conversation.
+        $moved_threads_count = 0;
         foreach ($second_conversation->threads as $thread) {
+            if (!in_array($thread->type, [Thread::TYPE_LINEITEM, Thread::TYPE_NOTE])
+                && $thread->state == Thread::STATE_PUBLISHED
+            ) {
+                $moved_threads_count++;
+            }
             $thread->conversation_id = $this->id;
             $thread->setMeta(Thread::META_PREV_CONVERSATION, $second_conversation->id);
             $thread->save();
+        }
+
+        // Moving threads does not invoke ThreadObserver::created(),
+        // so we update threads_count manually here.
+        if ($moved_threads_count) {
+            $this->threads_count += $moved_threads_count;
+            $this->save();
+
+            $second_conversation->threads_count -= $moved_threads_count;
+            $second_conversation->save();
         }
 
         // Add record to the new conversation.
@@ -1507,6 +1979,41 @@ class Conversation extends Model
                     continue 2;
                 }
             }
+        }
+    }
+
+    /**
+     * Get users who deleted conversations in one query.
+     */
+    public static function loadDeletedByUsers($conversations)
+    {
+        $ids = $conversations->pluck('id')->unique()->toArray();
+        if (!$ids) {
+            return;
+        }
+
+        $threads = Thread::whereIn('conversation_id', $ids)
+            ->where('action_type', Thread::ACTION_TYPE_DELETED_TICKET)
+            ->orderBy('id')
+            ->get()
+            ->groupBy('conversation_id');
+
+        $user_ids = [];
+        foreach ($threads as $group) {
+            $thread = $group->last();
+            if ($thread && $thread->created_by_user_id) {
+                $user_ids[] = $thread->created_by_user_id;
+            }
+        }
+
+        $users = $user_ids ? User::whereIn('id', array_unique($user_ids))->get()->keyBy('id') : collect();
+
+        foreach ($conversations as $conversation) {
+            $group = $threads->get($conversation->id);
+            $thread = $group ? $group->last() : null;
+            $conversation->setRelation('deleted_by_user', ($thread && isset($users[$thread->created_by_user_id]))
+                ? $users[$thread->created_by_user_id]
+                : null);
         }
     }
 
@@ -1748,52 +2255,74 @@ class Conversation extends Model
 
     /**
      * Get information on viewers for conversation table.
+     * Returns users in "users" key with the current user excluded: replying users first, then viewing users.
      */
     public static function getViewersInfo($conversations, $fields = ['id', 'first_name', 'last_name'], $exclude_user_ids = [])
     {
         $viewers_cache = \Cache::get('conv_view');
         $viewers = [];
         $user_ids = [];
+        // Skip stale records not yet removed by freescout:check-conv-viewers.
+        // Dates have 'Y-m-d H:i:s' format, so they can be compared as strings.
+        // https://github.com/freescout-help-desk/freescout/pull/5670
+        $min_date = \Carbon\Carbon::now()->subSeconds(30)->toDateTimeString();
         foreach ($conversations as $conversation) {
-            $first_user_id = null;
-            if (!empty($viewers_cache[$conversation->id])) {
-                // Get replying viewers
-                foreach ($viewers_cache[$conversation->id] as $user_id => $viewer) {
-                    if (!$first_user_id) {
-                        $first_user_id = $user_id;
-                    }
-                    if (!empty($viewer['r']) && !in_array($user_id, $exclude_user_ids)) {
-                        $viewers[$conversation->id] = [
-                            'user'     => null,
-                            'user_id'  => $user_id,
-                            'replying' => true,
-                        ];
-                        $user_ids[] = $user_id;
-                        break;
-                    }
+            if (empty($viewers_cache[$conversation->id]) || !is_array($viewers_cache[$conversation->id])) {
+                continue;
+            }
+            $replying = [];
+            $viewing = [];
+            foreach ($viewers_cache[$conversation->id] as $user_id => $viewer) {
+                if (in_array($user_id, $exclude_user_ids)
+                    || empty($viewer['t'])
+                    || $viewer['t'] < $min_date
+                ) {
+                    continue;
                 }
-                // Get first non-replying viewer
-                if (empty($viewers[$conversation->id]) && !in_array($user_id, $exclude_user_ids)) {
-                    $viewers[$conversation->id] = [
-                        'user'     => null,
-                        'user_id'  => $first_user_id,
-                        'replying' => false,
-                    ];
-                    $user_ids[] = $first_user_id;
+                $item = [
+                    'user'     => null,
+                    'user_id'  => $user_id,
+                    'replying' => !empty($viewer['r']),
+                ];
+                if ($item['replying']) {
+                    $replying[] = $item;
+                } else {
+                    $viewing[] = $item;
                 }
+                $user_ids[] = $user_id;
+            }
+            // Replying viewers go first.
+            $list = array_merge($replying, $viewing);
+            if ($list) {
+                // First viewer is kept on the top level for backward compatibility.
+                $viewers[$conversation->id] = $list[0];
+                $viewers[$conversation->id]['users'] = $list;
             }
         }
         // Get all viewing users in one query
         if ($user_ids) {
             $user_ids = array_unique($user_ids);
-            $users = User::select($fields)->whereIn('id', $user_ids)->get();
+            $users = User::select($fields)->whereIn('id', $user_ids)->get()->keyBy('id');
 
-            foreach ($viewers as $i => $viewer) {
-                foreach ($users as $user) {
-                    if ($user->id == $viewer['user_id']) {
-                        $viewers[$i]['user'] = $user;
+            foreach ($viewers as $conversation_id => $viewer) {
+                foreach ($viewer['users'] as $i => $item) {
+                    if (!empty($users[$item['user_id']])) {
+                        $viewers[$conversation_id]['users'][$i]['user'] = $users[$item['user_id']];
+                    } else {
+                        // User not found in DB.
+                        unset($viewers[$conversation_id]['users'][$i]);
                     }
                 }
+                // Remove not found users.
+                $viewers[$conversation_id]['users'] = array_values($viewers[$conversation_id]['users']);
+                if (!$viewers[$conversation_id]['users']) {
+                    unset($viewers[$conversation_id]);
+                    continue;
+                }
+                $first_user = $viewers[$conversation_id]['users'][0];
+                $viewers[$conversation_id]['user'] = $first_user['user'];
+                $viewers[$conversation_id]['user_id'] = $first_user['user_id'];
+                $viewers[$conversation_id]['replying'] = $first_user['replying'];
             }
         }
         return $viewers;
@@ -1823,10 +2352,14 @@ class Conversation extends Model
         \Eventy::action('conversation.state_changed', $this, $user, $prev_state);
     }
 
-    public function changeStatus($new_status, $user, $create_thread = true)
+    public function changeStatus($new_status, $user = null, $create_thread = true)
     {
-        if (!array_key_exists($new_status, self::$statuses)) {
+        if (!array_key_exists((int)$new_status, self::$statuses)) {
             return;
+        }
+
+        if (!$user) {
+            $user = new User();
         }
         
         $prev_status = $this->status;
@@ -1847,12 +2380,12 @@ class Conversation extends Model
             // todo: this need to be changed for API
             $thread->source_type = Thread::SOURCE_TYPE_WEB;
             $thread->customer_id = $this->customer_id;
-            $thread->created_by_user_id = $user->id;
+            $thread->created_by_user_id = $user ? $user->id : null;
             $thread->save();
         }
 
         event(new ConversationStatusChanged($this));
-        \Eventy::action('conversation.status_changed', $this, $user, $changed_on_reply = false, $prev_status);
+        \Eventy::action('conversation.status_changed', $this, $user ?? null, $changed_on_reply = false, $prev_status);
     }
 
     public function changeUser($new_user_id, $user, $create_thread = true)
@@ -1943,7 +2476,7 @@ class Conversation extends Model
             // Collect folders IDs.
             $folder_ids = array_merge($folder_ids, ConversationFolder::whereIn('conversation_id', $ids)
                 ->distinct()
-                ->pluck('id')
+                ->pluck('folder_id')
                 ->toArray()
             );
             $folder_ids = array_unique($folder_ids);
@@ -1977,6 +2510,9 @@ class Conversation extends Model
             // Update counters.
             $folders = Folder::whereIn('id', $ids)->get();
             foreach ($folders as $folder) {
+                if ($folder->type == Folder::TYPE_STARRED) {
+                    self::clearStarredByUserCache($folder->user_id, $folder->mailbox_id);
+                }
                 $folder->updateCounters();
             }
         }
@@ -2000,6 +2536,17 @@ class Conversation extends Model
         $thread->edited_at = null;
         $thread->body = $body;
         $thread->setTo($this->customer_email);
+
+        if ($thread->type != Thread::TYPE_NOTE) {
+            // Like a reply from the editor, copy the conversation's CC and BCC
+            // unless the caller passed its own.
+            if (!array_key_exists('cc', $data)) {
+                $thread->setCc($this->getCcArray());
+            }
+            if (!array_key_exists('bcc', $data)) {
+                $thread->setBcc($this->getBccArray());
+            }
+        }
         $thread->save();
 
         // Update folders counters
@@ -2090,12 +2637,20 @@ class Conversation extends Model
                     $new_attachment->save();
 
                     try {
-                        $attachment_file = new \Illuminate\Http\UploadedFile(
-                            $attachment->getLocalFilePath(), $attachment->file_name,
-                            null, null, true
-                        );
+                        $content_stream = '';
+                        $attachment_file = null;
 
-                        $file_info = Attachment::saveFileToDisk($new_attachment, $new_attachment->file_name, '', $attachment_file);
+                        if (\Helper::isLocalStorage()) {
+                            $attachment_file = new \Illuminate\Http\UploadedFile(
+                                $attachment->getLocalFilePath(), $attachment->file_name,
+                                null, null, true
+                            );
+                        } else {
+                            // File in remote storage.
+                            $content_stream = $attachment->getFileStream();
+                        }
+
+                        $file_info = Attachment::saveFileToDisk($new_attachment, $new_attachment->file_name, $content_stream, $attachment_file);
 
                         if (!empty($file_info['file_dir'])) {
                             $new_attachment->file_dir = $file_info['file_dir'];
@@ -2186,6 +2741,14 @@ class Conversation extends Model
         $conversation->imported = (int)($data['imported'] ?? false);
         $conversation->closed_at = $data['closed_at'] ?? null;
         $conversation->channel = $data['channel'] ?? null;
+        // Customer's channel ID the conversation is held with.
+        // A customer can have several channel IDs for the same channel.
+        $conversation->channel_id = null;
+        if ($conversation->channel) {
+            $conversation->channel_id = $data['channel_id']
+                ?? $customer->getCachedChannelId($conversation->channel)
+                ?: $customer->getChannelId($conversation->channel);
+        }
         $conversation->preview = '';
 
         // Phone conversation is always pending.
@@ -2269,8 +2832,11 @@ class Conversation extends Model
     public static function refreshConversations($conversation, $thread)
     {
         \App\Events\RealtimeConvNewThread::dispatchSelf($thread);
-        \App\Events\RealtimeMailboxNewThread::dispatchSelf($conversation->mailbox_id);
-        \App\Events\RealtimeChat::dispatchSelf($conversation->mailbox_id);
+        \App\Events\RealtimeMailboxNewThread::dispatchSelf($conversation->mailbox_id, $thread->id, (int)$conversation->isChat(), $thread->state);
+        // Alerts about new conversations in a mailbox.
+        \App\Events\RealtimeChat::dispatchSelf($conversation->mailbox_id, $thread->id, (int)$conversation->isChat());
+        // Alerts about new conversations in a folder.
+        \App\Events\RealtimeConvList::dispatchSelf($conversation->folder_id, $thread->id);
     }
 
     public static function getConvTableSorting($request = null)
@@ -2295,6 +2861,39 @@ class Conversation extends Model
         }
 
         return $result;
+    }
+
+    /**
+     * Convert a date picked by the user (a day in the user's time zone)
+     * into the start or the end of that day in the app time zone,
+     * as created_at is stored in the app time zone.
+     *
+     * @param string    $date
+     * @param User|null $user
+     * @param bool      $end_of_day
+     *
+     * @return string|null
+     */
+    public static function getSearchDateBound($date, $user = null, $end_of_day = false)
+    {
+        if (!$user) {
+            $user = auth()->user();
+        }
+        $app_timezone = config('app.timezone') ?: User::DEFAULT_TIMEZONE;
+        $user_timezone = ($user && $user->timezone) ? $user->timezone : $app_timezone;
+
+        $carbon = \Helper::carbonDateParse($date, $user_timezone);
+        if (!$carbon) {
+            return null;
+        }
+        if ($end_of_day) {
+            $carbon->endOfDay();
+        } else {
+            $carbon->startOfDay();
+        }
+        $carbon->setTimezone($app_timezone);
+
+        return $carbon->format('Y-m-d H:i:s');
     }
 
     public static function search($q, $filters, $user = null, $query_conversations = null, $group_by = [])
@@ -2346,7 +2945,7 @@ class Conversation extends Model
                     //->orWhere('conversations.id', $q_int)
 					->orWhere('customers.first_name', $like_op, $like)
                     ->orWhere('customers.last_name', $like_op, $like)
-                    ->orWhere(\Helper::isPgSql() ? \DB::raw('(customers.first_name || \' \' || customers.last_name)') : \DB::raw('CONCAT(customers.first_name, " ", customers.last_name)'), $like_op, $like)
+                    ->orWhere(\Helper::isPgSql() ? \DB::raw('('.\DB::getTablePrefix().'customers.first_name || \' \' || '.\DB::getTablePrefix().'customers.last_name)') : \DB::raw('CONCAT('.\DB::getTablePrefix().'customers.first_name, " ", '.\DB::getTablePrefix().'customers.last_name)'), $like_op, $like)
                     ->orWhere('threads.body', $like_op, $like)
                     ->orWhere('threads.from', $like_op, $like)
                     ->orWhere('threads.to', $like_op, $like)
@@ -2371,21 +2970,27 @@ class Conversation extends Model
                     ->orWhere('threads.created_by_customer_id', '=', $customer_id);
             });
         }
-        if (!empty($filters['status'])) {
-            if (count($filters['status']) == 1) {
-                // = is faster than IN.
-                $query_conversations->where('conversations.status', '=', $filters['status'][0]);
-            } else {
-                $query_conversations->whereIn('conversations.status', $filters['status']);
-            }
+        if (!empty($filters['company']) && is_string($filters['company'])) {
+            // Subquery does not depend on the customers table being joined to the query.
+            $company = $filters['company'];
+            $query_conversations->whereIn('conversations.customer_id', function ($query) use ($company) {
+                $query->select('customers.id')->from('customers');
+                Customer::applyCompanyExactFilter($query, $company);
+            });
         }
-        if (!empty($filters['state'])) {
+        if (!empty($filters['status']) && is_array($filters['status'])) {
+            self::addStatusCondition($query_conversations, $filters['status']);
+        }
+        if (!empty($filters['state']) && is_array($filters['state'])) {
             if (count($filters['state']) == 1) {
                 // = is faster than IN.
                 $query_conversations->where('conversations.state', '=', $filters['state'][0]);
             } else {
                 $query_conversations->whereIn('conversations.state', $filters['state']);
             }
+        }
+        if (!empty($filters['priority']) && is_array($filters['priority'])) {
+            self::addPriorityCondition($query_conversations, $filters['priority']);
         }
         if (!empty($filters['subject'])) {
             $query_conversations->where('conversations.subject', $like_op, '%'.mb_strtolower($filters['subject']).'%');
@@ -2414,11 +3019,19 @@ class Conversation extends Model
         if (!empty($filters['id'])) {
             $query_conversations->where('conversations.id', '=', $filters['id']);
         }
+        // The day picked by the user is a day in the user's time zone,
+        // while created_at is stored in the app time zone.
         if (!empty($filters['after'])) {
-            $query_conversations->where('conversations.created_at', '>=', date('Y-m-d 00:00:00', strtotime($filters['after'])));
+            $after = self::getSearchDateBound($filters['after'], $user, false);
+            if ($after) {
+                $query_conversations->where('conversations.created_at', '>=', $after);
+            }
         }
         if (!empty($filters['before'])) {
-            $query_conversations->where('conversations.created_at', '<=', date('Y-m-d 23:59:59', strtotime($filters['before'])));
+            $before = self::getSearchDateBound($filters['before'], $user, true);
+            if ($before) {
+                $query_conversations->where('conversations.created_at', '<=', $before);
+            }
         }
 
         // Join tables if needed.
@@ -2520,14 +3133,20 @@ class Conversation extends Model
 
     public static function getChats($mailbox_id, $offset = 0, $limit = self::CHATS_LIST_SIZE+1)
     {
-        $chats = Conversation::where('type', self::TYPE_CHAT)
+        $query = Conversation::where('type', self::TYPE_CHAT)
             ->where('mailbox_id', $mailbox_id)
             ->where('state', self::STATE_PUBLISHED)
             ->whereIn('status', [self::STATUS_ACTIVE, self::STATUS_PENDING])
             ->orderBy('last_reply_at', 'desc')
             ->offset($offset)
-            ->limit($limit)
-            ->get();
+            ->limit($limit);
+
+        // Check access.
+        $user = auth()->user();
+        if ($user->canSeeOnlyAssignedConversations()) {
+            $query->where('conversations.user_id', $user->id);
+        }
+        $chats = $query->get();
 
         // Preload customers.
         if (count($chats)) {
@@ -2535,6 +3154,29 @@ class Conversation extends Model
         }
 
         return $chats;
+    }
+
+    // Get conversation list for Conversations column.
+    public static function getConvList($user, $folder, $offset = 0)
+    {
+        $query_conversations = Conversation::getQueryByFolder($folder, $user->id);
+        $folder->queryAddOrderBy($query_conversations);
+
+        // Check access.
+        if ($user->canSeeOnlyAssignedConversations()) {
+            $query_conversations->where('conversations.user_id', $user->id);
+        }
+        // Not using standard pagination allow to avoid extra count() SQL query.
+        $conversations = $query_conversations
+            ->offset($offset)
+            ->limit(Conversation::CONV_LIST_SIZE+1)
+            ->get();
+
+        if (count($conversations)) {
+            Conversation::loadCustomers($conversations);
+        }
+
+        return $conversations;
     }
 
     public static function queryContainsStr($query_str, $substr)
@@ -2547,9 +3189,18 @@ class Conversation extends Model
 
     public function userHasAccessToMailbox($user_id)
     {
-        return MailboxUser::where('mailbox_id', $this->mailbox_id)
+        $has_access = \Helper::memoryCacheGet('mailbox_access.'.$this->mailbox_id.'_'.$user_id);
+        if (!is_null($has_access)) {
+            return $has_access;
+        }
+
+        $has_access = MailboxUser::where('mailbox_id', $this->mailbox_id)
             ->where('user_id', $user_id)
             ->exists();
+
+        \Helper::memoryCachePut('mailbox_access.'.$this->mailbox_id.'_'.$user_id, $has_access);
+
+        return $has_access;
     }
 
     public function chatShouldStartNew($mailbox = null)
@@ -2558,12 +3209,31 @@ class Conversation extends Model
             $mailbox = $this->mailbox;
         }
         if (!empty($mailbox->meta['chat_start_new'])
-            && ($this->status == Conversation::STATUS_CLOSED
-                || $this->state == Conversation::STATE_DELETED)
+            && ($this->isClosed() || $this->state == Conversation::STATE_DELETED)
         ) {
             return true;
         } else {
             return false;
         }
+    }
+
+    public function isAssignedToUser($user)
+    {
+        return \Eventy::filter('conversation.is_user_assignee', $this->user_id == $user->id, $this, $user->id);
+    }
+
+    // Check if conversation mailbox is archived using caching.
+    public function isMailboxArchived()
+    {
+        $is_archived = \Helper::memoryCacheGet('is_archived.'.$this->mailbox_id);
+        if (!is_null($is_archived)) {
+            return $is_archived;
+        }
+
+        $is_archived = $this->mailbox->isArchived();
+
+        \Helper::memoryCachePut('is_archived.'.$this->mailbox_id, $is_archived);
+
+        return $is_archived;
     }
 }

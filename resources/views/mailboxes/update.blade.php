@@ -24,6 +24,36 @@
                     
 	                @action('mailbox.update.before_name', $mailbox, $errors)
 
+                    @if (Auth::user()->isAdmin())
+                        <div class="form-group{{ $errors->has('state') ? ' has-error' : '' }}">
+                            <label class="col-sm-2 control-label">{{ __('Archived') }}</label>
+
+                            <div class="col-sm-6">
+                                {{--<div class="btn-group" data-toggle="buttons">
+                                    <label class="btn btn-default @if (old('state', $mailbox->state) == App\Mailbox::STATE_ACTIVE) active @endif">
+                                        <input type="radio" name="state" value="{{ App\Mailbox::STATE_ACTIVE }}" autocomplete="off" @if (old('state', $mailbox->state) == App\Mailbox::STATE_ACTIVE)checked="checked"@endif>
+                                        <i class="glyphicon glyphicon-ok text-success"></i> {{ __('Active') }}
+                                    </label>
+
+                                    <label class="btn btn-default">
+                                        <input type="radio" name="state" value="{{ App\Mailbox::STATE_ARCHIVED }}" autocomplete="off">
+                                        <i class="glyphicon glyphicon-lock"></i> {{ __('Archived') }}
+                                    </label>
+                                </div>--}}
+                                <div class="controls">
+                                    <div class="onoffswitch-wrap">
+                                        <div class="onoffswitch">
+                                            <input type="checkbox" name="state" value="{{ App\Mailbox::STATE_ARCHIVED }}" id="mailbox_state" class="onoffswitch-checkbox"  @if (old('state', $mailbox->state) == App\Mailbox::STATE_ARCHIVED) checked="checked" @endif>
+                                            <label class="onoffswitch-label" for="mailbox_state"></label>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                @include('partials/field_error', ['field'=>'name'])
+                            </div>
+                        </div>
+                    @endif
+
                     <div class="form-group{{ $errors->has('name') ? ' has-error' : '' }}">
                         <label for="name" class="col-sm-2 control-label">{{ __('Mailbox Name') }}</label>
 
@@ -118,9 +148,9 @@
                             <div class="col-sm-6">
                                 <select id="ticket_status" class="form-control input-sized" name="ticket_status" required autofocus>
                                     <option value="{{ App\Mailbox::TICKET_STATUS_KEEP_CURRENT }}" @if (old('ticket_status', $mailbox->ticket_status) == App\Mailbox::TICKET_STATUS_KEEP_CURRENT)selected="selected"@endif>{{ __('Keep Current') }}</option>
-                                    <option value="{{ App\Mailbox::TICKET_STATUS_ACTIVE }}" @if (old('ticket_status', $mailbox->ticket_status) == App\Mailbox::TICKET_STATUS_ACTIVE)selected="selected"@endif>{{ __('Active') }}</option>
-                                    <option value="{{ App\Mailbox::TICKET_STATUS_PENDING }}" @if (old('ticket_status', $mailbox->ticket_status) == App\Mailbox::TICKET_STATUS_PENDING)selected="selected"@endif>{{ __('Pending') }}</option>
-                                    <option value="{{ App\Mailbox::TICKET_STATUS_CLOSED }}" @if (old('ticket_status', $mailbox->ticket_status) == App\Mailbox::TICKET_STATUS_CLOSED)selected="selected"@endif>{{ __('Closed') }}</option>
+                                    @foreach (App\Conversation::getStatusesWithNames([App\Conversation::STATUS_SPAM]) as $status_id => $status_name)
+                                        <option value="{{ $status_id }}" @if (old('ticket_status', $mailbox->ticket_status) == $status_id)selected="selected"@endif>{{ $status_name }}</option>
+                                    @endforeach
                                 </select>
 
                                 @include('partials/field_error', ['field'=>'ticket_status'])
@@ -164,8 +194,11 @@
 
                             <div class="col-sm-6">
                                 <div class="controls">
+                                    @php
+                                        $chat_available = \Helper::isChatModeAvailable()
+                                    @endphp
                                     <label for="chat_start_new" class="checkbox inline plain">
-                                        <input type="checkbox" name="chat_start_new" value="1" id="chat_start_new" @if (old('chat_start_new', $mailbox->getMeta('chat_start_new')))checked="checked"@endif> <span>{{ __('Start a new conversation when receiving a reply to the closed / deleted Chat conversation') }}</span>
+                                        <input type="checkbox" name="chat_start_new" value="1" id="chat_start_new" @if (!$chat_available) disabled @endif @if (old('chat_start_new', $mailbox->getMeta('chat_start_new')))checked="checked"@endif> <span @if (!$chat_available)class="text-help"@endif>{{ __('Start a new conversation when receiving a reply to the closed / deleted Chat conversation') }}</span>
                                     </label>
                                 </div>
                             </div>

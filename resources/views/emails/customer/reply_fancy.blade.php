@@ -7,13 +7,15 @@
         pre { font-family: Menlo, Monaco, monospace, sans-serif; padding: 0 0 1.6em 0; color:#333333; line-height:15px; }
         img { max-width:100%; }
         a { color: #346CC4; text-decoration:none; }
+        {!! safe_raw_html(\Eventy::filter('reply_email.css', '')) !!}
     </style>
 </head>
 <body style="-webkit-text-size-adjust:none;">@php $reply_separator = \MailHelper::getHashedReplySeparator($headers['Message-ID']); @endphp
-	<div id="{{ $reply_separator }}" class="{{ $reply_separator }}" data-fs="{{ $reply_separator }}" style="width:100%!important; margin:0; padding:0">
+	<div id="{{ $reply_separator }}" class="{{ $reply_separator }}" data-fs="{{ $reply_separator }}" style="width:100%!important; margin:0; padding:0">{!! safe_raw_html(\Eventy::filter('reply_email.header', '')) !!}
 	    @php
 	    	$is_forwarded = !empty($threads[0]) ? $threads[0]->isForwarded() : false;
 	    	$is_rtl = \Helper::isLocaleRtl();
+	    	$signature_mailbox = $mailbox;
 	    @endphp
 		@foreach ($threads as $thread)
 			@if ($loop->index == 1)<!-- originalMessage --><div class="gmail_quote" style="height:0; font-size:0px; line-height:0px; color:#ffffff;"></div>@endif
@@ -67,11 +69,19 @@
                     	@if ($thread->source_via == App\Thread::PERSON_USER && $mailbox->before_reply && $loop->first)
                             <span style="color:#b5b5b5">{{ $mailbox->before_reply }}</span><br><br>
                         @endif
-                        {!! $thread->getCleanBody() !!}
+                        {!! $thread->getCleanBody('', true) !!}
 
                         @action('reply_email.before_signature', $thread, $loop, $threads, $conversation, $mailbox, $threads_count)
                         @if ($thread->source_via == App\Thread::PERSON_USER && \Eventy::filter('reply_email.include_signature', true, $thread))
-                            <br>{!! $conversation->getSignatureProcessed(['thread' => $thread], true) !!}
+							@php
+								if ($loop->index > 0 && !empty($mailbox_change_history[$thread->id])) {
+									$new_mailbox = App\Mailbox::find($mailbox_change_history[$thread->id]);
+									if ($new_mailbox) {
+										$signature_mailbox = $new_mailbox;
+									}
+								}
+							@endphp
+                            <br>{!! $conversation->getSignatureProcessed(['thread' => $thread], true, $signature_mailbox) !!}
                         @endif
                         @action('reply_email.after_signature', $thread, $loop, $threads, $conversation, $mailbox, $threads_count)
                         <br><br>
@@ -89,10 +99,13 @@
 		@endif
 		<div style="height:0; font-size:0px; line-height:0px; color:#ffffff;">	                    	
 			@if (\App\Option::get('open_tracking'))
-				<img src="{{ route('open_tracking.set_read', ['conversation_id' => $threads->first()->conversation_id, 'thread_id' => $threads->first()->id, 'otr' => '1']) }}" alt="" />
+				@php
+					$first_thread = $threads->first();
+				@endphp
+				<img src="{{ route('open_tracking.set_read', ['conversation_id' => $first_thread->conversation_id, 'thread_id' => $first_thread->id, 'hash' => App\Thread::getOpenTrackingHash($first_thread, $conversation, $mailbox), 'otr' => '1']) }}" alt="" />
 			@endif
 			<span style="font-size: 0px; line-height: 0px; color:#ffffff !important;">{{-- Extra symbols not to show message marker in Gmail snippet preview --}} &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj; &zwnj;{{-- In addition to Message-ID header to detect relies --}}{{ \MailHelper::getMessageMarker($headers['Message-ID']) }}</span>
-		</div>
+		</div>{!! safe_raw_html(\Eventy::filter('reply_email.footer', '')) !!}
 	</div>
 </body>
 </html>

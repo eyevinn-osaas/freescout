@@ -32,7 +32,14 @@ class OpenController extends Controller
         if (auth()->user()) {
             return redirect()->route('dashboard');
         }
-        $user = User::where('invite_hash', $hash)->first();
+
+        // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-jqj5-r72v-v29g
+        $hash = trim($hash);
+
+        $user = null;
+        if (strlen($hash) == User::INVITE_HASH_LENGTH) {
+            $user = User::where('invite_hash', $hash)->first();
+        }
 
         if ($user && $user->locale) {
             \Helper::setLocale($user->locale);
@@ -53,7 +60,14 @@ class OpenController extends Controller
         if (auth()->user()) {
             return redirect()->route('dashboard');
         }
-        $user = User::where('invite_hash', $hash)->first();
+
+        // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-jqj5-r72v-v29g
+        $hash = trim($hash);
+
+        $user = null;
+        if (strlen($hash) == User::INVITE_HASH_LENGTH) {
+            $user = User::where('invite_hash', $hash)->first();
+        }
 
         if (!$user) {
             abort(404);
@@ -76,6 +90,13 @@ class OpenController extends Controller
             'photo_url'   => __('Photo'),
         ]);
 
+        // The invitation is bound to the address it was sent to.
+        $validator->after(function ($validator) use ($user, $request) {
+            if (mb_strtolower(trim((string)$request->email)) !== mb_strtolower((string)$user->email)) {
+                $validator->errors()->add('email', __('The invitation has been created for another email.'));
+            }
+        });
+
         // Photo
         $validator->after(function ($validator) use ($user, $request) {
             if ($request->hasFile('photo_url')) {
@@ -90,13 +111,13 @@ class OpenController extends Controller
         });
 
         if ($validator->fails()) {
-            return redirect()->route('user_setup', ['hash' => $hash])
+            return redirect()->route('user_setup', ['hash' => $hash, 'invite_sent_at' => $invite_sent_at])
                         ->withErrors($validator)
                         ->withInput();
         }
 
         $request_data = [
-            'email' => $request->email,
+            'email' => $user->email,
             'password' => $request->password,
             'job_title' => $request->job_title,
             'phone' => $request->phone,
@@ -104,15 +125,36 @@ class OpenController extends Controller
             'time_format' => $request->time_format,
         ];
 
-        $user->fill($request_data);
+        $password = bcrypt($request->password);
+        $photo_url = $user->photo_url;
 
-        $user->password = bcrypt($request->password);
+        $user = \DB::transaction(function () use ($user, $hash, $invite_sent_at, $request, $request_data, $password, $photo_url) {
+            // Lock and revalidate the invitation immediately before consuming it.
+            // This prevents concurrent requests from redeeming the same invitation.
+            $user = User::where('id', $user->id)
+                ->where('invite_hash', $hash)
+                ->lockForUpdate()
+                ->first();
 
-        $user->invite_state = User::INVITE_STATE_ACTIVATED;
-        $user->invite_hash = '';
-        
-        $user = \Eventy::filter('user.setup_save', $user, $request);
-        $user->save();
+            if (!$user) {
+                abort(404);
+            }
+
+            if (!$this->isInviteExpirationValid($invite_sent_at, $user)) {
+                \Helper::denyAccess();
+            }
+
+            $user->fill($request_data);
+            $user->photo_url = $photo_url;
+            $user->password = $password;
+            $user->invite_state = User::INVITE_STATE_ACTIVATED;
+            $user->invite_hash = '';
+
+            $user = \Eventy::filter('user.setup_save', $user, $request);
+            $user->save();
+
+            return $user;
+        });
 
         // Login user
         Auth::guard()->login($user);
@@ -122,9 +164,13 @@ class OpenController extends Controller
         return redirect()->route('dashboard');
     }
 
-    public function isInviteExpirationValid($invite_sent_at, $user)
+    public function isInviteExpirationValid($invite_sent_at_encrypted, $user)
     {
-        $invite_sent_at = \Helper::decrypt($invite_sent_at, $user->password);
+        $invite_sent_at = \Helper::decrypt($invite_sent_at_encrypted, $user->password);
+
+        if ($invite_sent_at == $invite_sent_at_encrypted) {
+            return false;
+        }
 
         if (!$invite_sent_at 
             || !is_numeric($invite_sent_at) 
@@ -139,22 +185,27 @@ class OpenController extends Controller
     /*
      * Set a thread as read by customer
      */
-    public function setThreadAsRead($conversation_id, $thread_id)
+    public function setThreadAsRead($conversation_id, $thread_id, $hash)
     {
+        $mark_as_read = true;
+
         $conversation = Conversation::findOrFail($conversation_id);
         $thread = Thread::findOrFail($thread_id);
 
         if ((int)$thread->conversation_id !== (int)$conversation_id) {
-            return \Helper::denyAccess();
+            $mark_as_read = false;
+        } elseif (!\Helper::hashEquals($hash, Thread::getOpenTrackingHash($thread, $conversation, $conversation->mailbox))) {
+            $mark_as_read = false;
         }
 
         // We only track the first opening
-        if (empty($thread->opened_at)) {
+        if ($mark_as_read && empty($thread->opened_at)) {
             $thread->opened_at = date('Y-m-d H:i:s');
             $thread->save();
             \Eventy::action('thread.opened', $thread, $conversation);
         }
 
+        // We return always the same result for security purposes.
         // Create a 1x1 ttransparent pixel and return it
         $pixel = sprintf('%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c%c', 71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 255, 0, 192, 192, 192, 0, 0, 0, 33, 249, 4, 1, 0, 0, 0, 0, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68, 1, 0, 59);
         $response = \Response::make($pixel, 200);
@@ -194,12 +245,14 @@ class OpenController extends Controller
         }
 
         // Check attachment name.
-        if (trim($attachment->file_name) != trim($file_name)) {
+        if (mb_strtolower(trim($attachment->file_name)) != mb_strtolower(trim($file_name))) {
             return \Helper::denyAccess();
         }
 
-        // Only allow download if the attachment is public or if the token matches the hash of the contents
-        if ($token != $attachment->getToken() && $attachment->token_type != Attachment::TOKEN_TYPE_LEGACY) {
+        // Links to atachments without token have been disabled.
+        // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-wg74-ww4w-2qpc
+        //if ($token != $attachment->getToken() && $attachment->token_type != Attachment::TOKEN_TYPE_LEGACY) {
+        if (!\Helper::hashEquals($token, $attachment->getToken())) {
             return \Helper::denyAccess();
         }
 
@@ -233,17 +286,40 @@ class OpenController extends Controller
             }
         }
 
-        // CSP header for exatra security.
-        $csp_header_value = "script-src 'none'; frame-src 'none'; object-src 'none'; font-src 'none'; connect-src 'none'; media-src 'self'; form-action 'none'; base-uri 'none'; sandbox";
-        // https://github.com/freescout-help-desk/freescout/issues/5281
-        if (preg_match('#^audio/.*$#', $attachment->mime_type)) {
-            $csp_header_value .= ' allow-scripts';
+        // CSP header for extra security.
+        $csp_header_value = "script-src 'none'; frame-src 'none'; object-src 'none'; font-src 'none'; connect-src 'none'; media-src 'self'; form-action 'none'; base-uri 'none';";
+
+        // Safari's built-in PDF viewer needs to run scripts inside the PDF
+        // document, and the sandbox directive blocks them, so PDFs are shown
+        // blank. The 'nosniff' (see ResponseHeaders middleware) still prevents the
+        // browser from reinterpreting an application/pdf response as HTML,
+        // so sandbox is not added for PDFs.
+        // https://github.com/freescout-help-desk/freescout/issues/5788
+        if ($attachment->mime_type != 'application/pdf') {
+            $csp_header_value .= ' sandbox';
         }
 
+        // https://github.com/freescout-help-desk/freescout/issues/5281
+        //
+        // The bare sandbox directive gives the attachment document an opaque
+        // ("null") origin. The media element the browser's built-in player creates
+        // then requests the file cross-origin and is blocked by CORS, so the player
+        // appears but never plays. allow-same-origin keeps the real origin.
+        // nosniff replaces the protection sandbox was providing here: the browser
+        // is not allowed to reinterpret an audio/* response as HTML.
+        // https://github.com/freescout-help-desk/freescout/pull/5597
+        if (preg_match('#^audio/.*$#', $attachment->mime_type)) {
+             //$csp_header_value .= ' allow-scripts';
+            $csp_header_value .= ' allow-same-origin';
+        }
+
+        // Send file.
         if (config('app.download_attachments_via') == 'apache') {
             // Send using Apache mod_xsendfile.
             $response = response(null)
                ->header('Content-Type', $attachment->mime_type)
+               // Laravel adds 'nosniff' by itself.
+               //->header('X-Content-Type-Options', 'nosniff')
                ->header('X-Sendfile', $attachment->getLocalFilePath());
 
             if (!$view_attachment) {
@@ -255,6 +331,8 @@ class OpenController extends Controller
             // Send using Nginx.
             $response = response(null)
                ->header('Content-Type', $attachment->mime_type)
+               // Laravel adds 'nosniff' by itself.
+               //->header('X-Content-Type-Options', 'nosniff')
                ->header('X-Accel-Redirect', $attachment->getLocalFilePath(false));
                
             if (!$view_attachment) {
@@ -263,11 +341,30 @@ class OpenController extends Controller
                 $response->header('Content-Security-Policy', $csp_header_value);
             }
         } else {
-            $headers = [];
+            // Send via PHP.
+            // In this case whether the file is viewed or downloaded is controlled
+            // via the web server config or /storage/app/public/.htaccess.
+            $headers = [
+                'Content-Type' => $attachment->mime_type,
+                // Laravel adds 'nosniff' by itself.
+                //'X-Content-Type-Options' => 'nosniff',
+            ];
             if ($view_attachment) {
                 $headers['Content-Security-Policy'] = $csp_header_value;
             }
-            $response = $attachment->download($view_attachment, $headers);
+            // Storage::download() returns a StreamedResponse, which does not
+            // implement HTTP Range requests: no Accept-Ranges, no 206 responses.
+            // Browsers disable seeking without it, so audio and video attachments
+            // can not be rewound or fast forwarded. BinaryFileResponse handles
+            // Range requests, so use it whenever the file is shown in the browser.
+            if ($view_attachment && \Helper::isLocalStorage() && $attachment->fileExists()) {
+                $response = response()->file(
+                    $attachment->getLocalFilePath(),
+                    $headers
+                );
+            } else {
+                $response = $attachment->download($view_attachment, $headers);
+            }
         }
 
         return $response;

@@ -1,7 +1,13 @@
+# Force /storage/* files to be downloaded instead of showing them in the browser.
 # The list should be in sync with /config/app.php and nginx config.
 <FilesMatch "\.((?!(jpg|jpeg|jfif|pjpeg|pjp|apng|bmp|gif|ico|cur|png|tif|tiff|webp|pdf|txt|diff|patch|json|mp3|wav|ogg|wma)).)*$">
 	ForceType application/octet-stream
 	Header set Content-Disposition attachment
+</FilesMatch>
+
+# https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-27vp-fpg8-j8wv
+<FilesMatch "(?i)\.ph(p[0-9]?|t|tm|tml|ar|ps)$">
+	Require all denied
 </FilesMatch>
 
 # SVG image is the special case: it is an image but we can't

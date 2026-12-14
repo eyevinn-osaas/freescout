@@ -12,7 +12,7 @@
             @action('thread.after_header', $thread, $loop, $threads, $conversation, $mailbox)
         </div>
         <div class="dropdown thread-options">
-            <span class="dropdown-toggle {{--glyphicon glyphicon-option-vertical--}}" data-toggle="dropdown" role="button" aria-expanded="false" aria-haspopup="true"><b class="caret"></b></span>
+            <span class="dropdown-toggle {{--glyphicon glyphicon-option-vertical--}}" data-toggle="dropdown" role="button" @if (Auth::user()->isAdmin())tabindex="0" @endif aria-expanded="false" aria-haspopup="true"><b class="caret"></b></span>
             @if (Auth::user()->isAdmin())
                 <ul class="dropdown-menu dropdown-menu-right" role="menu">
                     @action('thread.menu', $thread)
@@ -86,14 +86,14 @@
                                 @endif
                             @else
                                 @if (\Helper::isPrint())
-                                    {{ $thread->created_by_user_cached->getFullName() }}
+                                    {{ optional($thread->created_by_user_cached)->getFullName() }}
                                 @else
                                     @include('conversations/thread_by', ['as_link' => true])
                                 @endif
                             @endif
                         </strong>
                         @if (\Helper::isPrint())
-                            <small>&lt;{{ ($thread->type == App\Thread::TYPE_CUSTOMER ? $thread->customer_cached->getMainEmail() : $mailbox->email ) }}&gt;</small>
+                            <small>&lt;{{ ($thread->type == App\Thread::TYPE_CUSTOMER ? optional($thread->customer_cached)->getMainEmail() : $mailbox->email ) }}&gt;</small>
                             @if ($thread->isNote())
                                 [{{ __('Note') }}]
                             @endif
@@ -104,15 +104,30 @@
                     @if ($thread->type != App\Thread::TYPE_NOTE || $thread->isForward())
                         <div class="thread-recipients">
                             @action('thread.before_recipients', $thread, $loop, $threads, $conversation, $mailbox)
+                            @php
+                                // Highlight "From" field if "From" header is different from "Reply-To".
+                                $from_header = $thread->isCustomerMessage() ? $thread->getFromIfDifferentFromReplyTo($customer ?? null) : '';
+                                // The thread's actual author may differ from the customer the conversation is currently attributed to.
+                                $owner_mismatch = $thread->isCustomerMessage() && isset($conversation) && $thread->customer_id != $conversation->customer_id;
+                            @endphp
                             @if (($thread->isUserMessage() && $thread->from && array_key_exists($thread->from, $mailbox->getAliases()))
                                 || ($thread->isCustomerMessage() && isset($customer) && count($customer->emails) > 1)
-                                || ($thread->isCustomerMessage() && ($from_header = $thread->getFromHeader()) && isset($customer) && !$customer->hasEmail($from_header) )
+                                || !empty($from_header)
+                                || $owner_mismatch
                             )
-                                <div>
+                                <div @if (!empty($from_header) || $owner_mismatch) class="text-warning" @endif>
                                     <strong>
                                         {{ __("From") }}:
                                     </strong>
-                                    {{ $from_header ?? $thread->from }}
+                                    @if ($from_header)
+                                        @if ($from_header == $thread->from)
+                                            {{ $thread->from }}
+                                        @else
+                                            {{ $from_header }} → {{ $thread->from }}
+                                        @endif
+                                    @else
+                                        {{ $thread->from }}
+                                    @endif
                                 </div>
                             @endif
                             @if (($thread->isForward()
@@ -284,8 +299,8 @@
 
                 @if ($thread->body_original)
                     <div class='thread-meta'>
-                        <i class="glyphicon glyphicon-pencil"></i> {{ __("Edited by :whom :when", ['whom' => $thread->getEditedByUserName(), 'when' => App\User::dateDiffForHumansWithHours($thread->edited_at)]) }} &nbsp;<a href="#" class="thread-original-show help-link link-underlined">{{ __("Show original") }}</a><a href="#" class="thread-original-hide help-link link-underlined hidden">{{ __("Hide") }}</a>
-                        <div class="thread-original thread-text hidden">{!! safe_raw_html($thread->getCleanBodyOriginal()) !!}</div>
+                        <i class="glyphicon glyphicon-pencil"></i> {{ __("Edited by :whom :when", ['whom' => $thread->getEditedByUserName(), 'when' => App\User::dateDiffForHumansWithHours($thread->edited_at)]) }} &nbsp;<a href="#" class="thread-original-show help-link link-underlined">{{ __("Show Original") }}</a><a href="#" class="thread-original-hide help-link link-underlined hidden">{{ __("Hide") }}</a>
+                        <div class="thread-original thread-text hidden">{!! safe_raw_html(\Eventy::filter('thread.body_original_output', $thread->getCleanBodyOriginal(), $thread, $conversation, $mailbox)) !!}</div>
                     </div>
                 @endif
                 @if ($thread->opened_at)
@@ -298,7 +313,7 @@
             </div>
         </div>
         <div class="dropdown thread-options">
-            <span class="dropdown-toggle {{--glyphicon glyphicon-option-vertical--}}" data-toggle="dropdown" role="button" aria-expanded="false" aria-haspopup="true"><b class="caret"></b></span>
+            <span class="dropdown-toggle {{--glyphicon glyphicon-option-vertical--}}" data-toggle="dropdown" role="button" tabindex="0" aria-expanded="false" aria-haspopup="true"><b class="caret"></b></span>
             <ul class="dropdown-menu dropdown-menu-right" role="menu">
                 @if (Auth::user()->can('edit', $thread))
                     <li><a href="#" title="" class="thread-edit-trigger" role="button">{{ __("Edit") }}</a></li>
@@ -308,7 +323,7 @@
                 @endif
                 <li><a href="{{ route('conversations.create', ['mailbox_id' => $mailbox->id]) }}?from_thread_id={{ $thread->id }}" title="{{ __("Start a conversation from this thread") }}" class="new-conv" role="button">{{ __("New Conversation") }}</a></li>
                 @if ($thread->isCustomerMessage())
-                    <li><a href="{{ route('conversations.clone_conversation', ['mailbox_id' => $mailbox->id, 'from_thread_id' => $thread->id]) }}" title="{{ __("Clone a conversation from this thread") }}" class="new-conv" role="button">{{ __("Clone Conversation") }}</a></li>
+                    <li><a href="{{ route('conversations.clone_conversation', ['mailbox_id' => $mailbox->id, 'from_thread_id' => $thread->id, 'token' => csrf_token()]) }}" title="{{ __("Clone a conversation from this thread") }}" class="new-conv" role="button">{{ __("Clone Conversation") }}</a></li>
                 @endif
                 @action('thread.menu', $thread)
                 @if (Auth::user()->isAdmin())

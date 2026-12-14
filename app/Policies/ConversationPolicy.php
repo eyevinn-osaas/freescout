@@ -25,6 +25,10 @@ class ConversationPolicy
             return true;
         } else {
             if ($conversation->userHasAccessToMailbox($user->id)) {
+                // Regular users can not see Archived mailboxes.
+                if ($conversation->isMailboxArchived()) {
+                    return false;
+                }
                 // Maybe user can see only assigned conversations.
                 return $this->checkIsOnlyAssigned($conversation, $user);
             } else {
@@ -46,6 +50,10 @@ class ConversationPolicy
             return true;
         } else {
             if ($conversation->mailbox->users_cached->contains($user)) {
+                // Regular users can not see Archived mailboxes.
+                if ($conversation->isMailboxArchived()) {
+                    return false;
+                }
                 // Maybe user can see only assigned conversations.
                 return $this->checkIsOnlyAssigned($conversation, $user);
             } else {
@@ -64,16 +72,7 @@ class ConversationPolicy
      */
     public function update(User $user, Conversation $conversation)
     {
-        if ($user->isAdmin()) {
-            return true;
-        } else {
-            if ($conversation->userHasAccessToMailbox($user->id)) {
-                // Maybe user can see only assigned conversations.
-                return $this->checkIsOnlyAssigned($conversation, $user);
-            } else {
-                return false;
-            }
-        }
+        return $this->view($user, $conversation);
     }
 
     /**
@@ -91,6 +90,10 @@ class ConversationPolicy
                 return true;
             }
             if ($conversation->userHasAccessToMailbox($user->id)) {
+                // Regular users can not see Archived mailboxes.
+                if ($conversation->isMailboxArchived()) {
+                    return false;
+                }
                 // Maybe user can see only assigned conversations.
                 return $this->checkIsOnlyAssigned($conversation, $user);
             } else {
@@ -119,7 +122,7 @@ class ConversationPolicy
     public function checkIsOnlyAssigned($conversation, $user)
     {
         // Maybe user can see only assigned conversations.
-        if (!\Eventy::filter('conversation.is_user_assignee', $conversation->user_id == $user->id, $conversation, $user->id)
+        if (!$conversation->isAssignedToUser($user)
             && $conversation->created_by_user_id != $user->id
             && $user->canSeeOnlyAssignedConversations()
         ) {

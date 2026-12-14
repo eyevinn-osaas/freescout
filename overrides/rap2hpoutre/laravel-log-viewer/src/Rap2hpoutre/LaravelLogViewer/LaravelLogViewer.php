@@ -54,11 +54,16 @@ class LaravelLogViewer
      */
     public function setFolder($folder)
     {
+        // Sanitize folder.
+        // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-9ph7-f3hc-95gg
+        // order of '..' is important
+        $folder = str_replace(['\\', '/', chr(0), ':', '..'], '', $folder ?? '');
+
         if (app('files')->exists($folder)) {
           
             $this->folder = $folder;
-        }
-        else if(is_array($this->storage_path)) {
+        /*
+        } else if(is_array($this->storage_path)) {
            
             foreach ($this->storage_path as $value) {
                 
@@ -68,7 +73,7 @@ class LaravelLogViewer
                     $this->folder = $folder;
                     break;
                 }
-            }
+            }*/
         } else {
             
                 $logsPath = $this->storage_path . '/' . $folder;
@@ -99,12 +104,24 @@ class LaravelLogViewer
      */
     public function pathToLogFile($file)
     {
+        $logsPath = $this->storage_path;
+        $logsPath .= ($this->folder) ? '/' . $this->folder : '';
 
-        if (app('files')->exists($file)) { // try the absolute path
-      
-            return $file;
+        // Sanitize folder.
+        // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-9ph7-f3hc-95gg
+        // order of '..' is important
+        $file = str_replace(['\\', '/', chr(0), ':', '..'], '', $file ?? '');
+
+        // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-858x-8f77-9vc5
+        if (app('files')->exists($file)) {
+            // Absolute path.
+        } else {
+            // Relative path.
+            $file = $logsPath . '/' . $file;
         }
-        if (is_array($this->storage_path)) {
+
+        // Comment for security reasons.
+        /*if (is_array($this->storage_path)) {
      
             foreach ($this->storage_path as $folder) {
                 if (app('files')->exists($folder . '/' . $file)) { // try the absolute path
@@ -113,11 +130,8 @@ class LaravelLogViewer
                 }
             }
             return $file;
-        }
+        }*/
 
-        $logsPath = $this->storage_path;
-        $logsPath .= ($this->folder) ? '/' . $this->folder : '';
-        $file = $logsPath . '/' . $file;
         // check if requested file is really in the logs directory
         if (dirname($file) !== $logsPath) {
             throw new \Exception('No such log file: '.$file);
@@ -143,6 +157,38 @@ class LaravelLogViewer
     }
 
     /**
+     * Select the log file to display by default: the latest "laravel-*" file
+     * (by date in the file name), otherwise the most recently modified file.
+     *
+     * @param array $files Full paths of log files.
+     * @return string
+     */
+    protected function getLatestLogFile(array $files)
+    {
+        $laravel_files = [];
+        foreach ($files as $file) {
+            if (preg_match('/^laravel-.*\.log$/', basename($file))) {
+                $laravel_files[] = $file;
+            }
+        }
+
+        if (count($laravel_files)) {
+            // laravel-YYYY-MM-DD.log names sort chronologically.
+            usort($laravel_files, function ($a, $b) {
+                return strcmp(basename($b), basename($a));
+            });
+
+            return $laravel_files[0];
+        }
+
+        usort($files, function ($a, $b) {
+            return @filemtime($b) <=> @filemtime($a);
+        });
+
+        return $files[0];
+    }
+
+    /**
      * @return array
      */
     public function all()
@@ -154,7 +200,7 @@ class LaravelLogViewer
             if (!count($log_file)) {
                 return [];
             }
-            $this->file = $log_file[0];
+            $this->file = $this->getLatestLogFile($log_file);
         }
 
         $max_file_size = function_exists('config') ? config('logviewer.max_file_size', self::MAX_FILE_SIZE) : self::MAX_FILE_SIZE;

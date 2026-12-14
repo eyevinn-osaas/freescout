@@ -54,7 +54,15 @@
             </tr>
             <tr>
                 <th>{{ __('Protocol') }}</th>
-                <td class="table-main-col" id="system-app-protocol"></td>
+                <td class="table-main-col">
+                    <div id="system-app-protocol"></div>
+                    <div id="session_secure_cookie" data-session-secure="{{ (int)\Config::get('session.secure') }}" class="alert alert-danger margin-top hidden">
+                        .env &gt;&gt; SESSION_SECURE_COOKIE=true
+                    </div>
+                    <div id="protocol_push_notifications" class="alert alert-danger margin-top hidden">
+                        {{ __("HTTPS protocol is required for the browser push notifications to work.") }}
+                    </div>
+                </td>
             </tr>
             @if (\Helper::detectCloudFlare())
                 @php
@@ -160,16 +168,12 @@
                     <td class="table-main-col">
                         @if ($perm_path == 'storage/framework/cache/data/')
                             @if ($non_writable_cache_file)
-                                @if (strstr($non_writable_cache_file, 'shell_exec()'))
-                                    <span class="text-danger">{{ $non_writable_cache_file }}</span>
-                                @else
-                                    <strong class="text-danger">{{ __('Non-writable files found') }}</strong>
-                                    <br/>
-                                    <span class="text-danger">{{ $non_writable_cache_file }}</span>
-                                    <br/><br/>
-                                    {{ __('Run the following command') }} (<a href="{{ config('app.freescout_repo') }}/wiki/Installation-Guide#6-configuring-web-server" target="_blank">{{ __('read more') }}</a>):<br/>
-                                    <code>sudo chown -R www-data:www-data {{ base_path() }}</code>
-                                @endif
+                                <strong class="text-danger">{{ __('Non-writable files found') }}</strong>
+                                <br/>
+                                <span class="text-danger">{{ $non_writable_cache_file }}</span>
+                                <br/><br/>
+                                {{ __('Run the following command') }} (<a href="{{ config('app.freescout_repo') }}/wiki/Installation-Guide#6-configuring-web-server" target="_blank">{{ __('read more') }}</a>):<br/>
+                                <code>sudo chown -R www-data:www-data {{ base_path() }}</code>
                             @elseif (!$perm['status'])
                                 <strong class="text-danger">{{ __('Not writable') }} @if ($perm['value'])({{ $perm['value'] }})@endif</strong>
                             @else
@@ -271,7 +275,12 @@
                                 <table class="table">
                                     <tbody>
                                         <tr>
-                                            <th>{{ $loop->index+1 }}. {{ $payload['displayName'] }}</th>
+                                            <th>
+                                                {{ $loop->index+1 }}. {{ $payload['displayName'] }} 
+                                                @if ($payload['displayName'] == 'App\Jobs\TriggerAction' && !empty($payload['data']['command']))
+                                                    ({{ App\Job::getTriggerActionName($payload) }})
+                                                @endif
+                                            </th>
                                             <th>
                                                 <form action="{{ route('system.action') }}" method="POST" class="text-right">
                                                     {{ csrf_field() }}
@@ -367,7 +376,11 @@
                             <table class="table">
                                 <tbody>
                                     <tr>
-                                        <th colspan="2">{{ $loop->index+1 }}. {{ json_decode($job->payload, true)['displayName'] }} – <small><a href="{{ route('system.ajax_html', ['action' => 'job_details', 'param' => $job->id]) }}" data-trigger="modal" data-modal-title="{{ $loop->index+1 }}. {{ json_decode($job->payload, true)['displayName'] }}" data-modal-no-footer="true">{{ __('View Details') }}</a></small></th>
+                                        <th colspan="2">{{ $loop->index+1 }}. {{ json_decode($job->payload, true)['displayName'] }}
+                                            @if ($payload['displayName'] == 'App\Jobs\TriggerAction' && !empty($payload['data']['command']))
+                                                ({{ App\Job::getTriggerActionName($payload) }})
+                                            @endif
+                                         – <small><a href="{{ route('system.ajax_html', ['action' => 'job_details', 'param' => $job->id]) }}" data-trigger="modal" data-modal-title="{{ $loop->index+1 }}. {{ json_decode($job->payload, true)['displayName'] }}" data-modal-no-footer="true">{{ __('View Details') }}</a></small></th>
                                     </tr>
                                     <tr>
                                         <td>{{ __('Queue') }}</td>

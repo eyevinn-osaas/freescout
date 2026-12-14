@@ -30,6 +30,7 @@ var LangMessages = {
             {{-- Add here strings which you need to be translated in JS--}}
             "ajax_error": "{{ __("Error occurred. Please check your internet connection and try again.") }}",
             "error_occurred": "{{ __("Error occurred. Please try again later.") }}",
+            "file_too_large": "{{ __("File :name is too large. Maximum file size: :max_size.") }}",
             "error_occurred_updating": "{{ __('Error occurred. Please try again or try another :%a_start%update method:%a_end%', ['%a_start%' => '<a href="'.config('app.freescout_url').'/docs/update/" target="_blank">', '%a_end%' => '</a>']) }}",
             "upload_attachments": "{{ __("Upload Attachments") }}",
             "saved_replies": "{{ __("Saved Replies") }}",
@@ -59,7 +60,6 @@ var LangMessages = {
             "invite_sent": "{{ __("Invite email has been sent") }}",
             "invite_resent": "{{ __("Invite email has been resent") }}",
             "confirm_reset_password": "{{ __("Reset this User's password?") }}",
-            "push_protocol_alert": "{{ __("HTTPS protocol is required for the browser push notifications to work.") }}",
             "lost_connection": "{{ __("Lost internet connection") }}",
             "connection_restored": "{{ __("Connection restored") }}",
             "saved": "{{ __("Saved") }}",
@@ -74,6 +74,7 @@ var LangMessages = {
             "confirm_delete_module": "{{ __("Delete this module?") }}",
             "confirm_update": "{{ __("Please backup application files and database before you continue.") }}",
             "remove_format": "{{ __("Remove Formatting") }}",
+            "paste_as_plain_text": "{{ __("Paste as Plain Text") }}",
             "list": "{{ __("List") }}",
             "add_lower": "{{ __("add") }}",
             "user_viewing": "{{ __(":user is viewing") }}",
@@ -81,6 +82,7 @@ var LangMessages = {
             "new_message": "{{ __("New message") }}",
             "view_new_message": "{{ __("View new message") }}",
             "view_new_messages": "{{ __("View new messages (:count)") }}",
+            "autoplay": "{{ __("Autoplay is disabled in your browser. Click anywhere on this page to enable notification sounds, or allow Autoplay in your browser settings.") }}",
             @action('js.lang.messages')
             "update": "{{ __("Update") }}"
         }@if (!$loop->last),@endif

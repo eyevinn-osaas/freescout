@@ -18,7 +18,7 @@ return [
     | or any other location as required by the application or its packages.
     */
 
-    'version' => '1.8.218',
+    'version' => '1.8.255',
 
     /*
     |--------------------------------------------------------------------------
@@ -98,7 +98,7 @@ return [
     */
 
     'locale'          => env('APP_LOCALE', 'en'),
-    'locales'         => ['en', 'ar', 'zh-CN', 'zh-TW', 'hr', 'cs', 'da', 'nl', 'fi', 'fr', 'de', 'he', 'hu', 'it', 'ja', 'kz', 'ko', 'no', 'fa', 'pl', 'pt-PT', 'pt-BR', 'ro', 'ru', 'es', 'sk', 'sl', 'sv', 'tr', 'uk'],
+    'locales'         => ['en', 'ar', 'az', 'ca', 'zh-CN', 'zh-TW', 'hr', 'cs', 'da', 'nl', 'fi', 'fr', 'de', 'he', 'hu', 'it', 'ja', 'kz', 'ko', 'no', 'fa', 'pl', 'pt-PT', 'pt-BR', 'ro', 'ru', 'es', 'sk', 'sl', 'sv', 'tr', 'uk'],
     'locales_rtl'     => ['ar', 'fa', 'he'],
     'default_locale'  => 'en',
 
@@ -220,6 +220,7 @@ return [
     */
     'fetch_schedule'    => env('APP_FETCH_SCHEDULE', 1),
     'fetch_unseen'      => env('APP_FETCH_UNSEEN', 1),
+    'fetch_max_execution_time' => env('APP_FETCH_MAX_EXECUTION_TIME', 30), // minutes
 
     /*
     |--------------------------------------------------------------------------
@@ -247,6 +248,7 @@ return [
         'alert_fetch_period' => ['default' => 15], // min
         'email_branding'     => ['default' => true],
         'open_tracking'      => ['default' => true],
+        'mail_validate_cert' => ['default' => true],
         'subscription_defaults' => ['default' => []],
     ],
 
@@ -280,6 +282,19 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | File extensions that support agents are allowed to upload.
+    | Files with other extensions will be rejected.
+    | Must be in sync with corresponding parameter in .env.example.
+    |
+    | Should contain comma separated list: jpg,jpeg,png,gif...
+    |-------------------------------------------------------------------------
+    */
+    'allowed_extensions'    => env('APP_ALLOWED_EXTENSIONS') 
+                                ? explode(',', env('APP_ALLOWED_EXTENSIONS'))
+                                : ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'mp3', 'wav', 'ogg', 'wma', 'pdf', 'txt', 'csv', 'doc', 'docx', 'xls', 'xlsx'],
+
+    /*
+    |--------------------------------------------------------------------------
     | Allowed extensions and mime types for files uploaded by customers.
     | Files with other extensions and mime types will be renamed.
     |
@@ -293,7 +308,7 @@ return [
 
     'customer_allowed_mime_types'    => env('APP_CUSTOMER_ALLOWED_MIME_TYPES') 
                                 ? explode(',', env('APP_CUSTOMER_ALLOWED_MIME_TYPES'))
-                                : ['image/jpg', 'image/jpeg', 'image/gif', 'image/bmp', 'image/x-ms-bmp', 'image/webp', 'audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/x-ms-wma', 'application/pdf', 'text/plain', 'text/csv', 'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.ms-excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+                                : ['image/jpg', 'image/jpeg', 'image/png', 'image/gif', 'image/bmp', 'image/x-ms-bmp', 'image/webp', 'audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/x-ms-wma', 'application/pdf', 'text/plain', 'text/csv', 'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.ms-excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
 
     /*
     |--------------------------------------------------------------------------
@@ -304,10 +319,11 @@ return [
     | to avoid sending multiple duplicate emails to other recipients.
     |
     | https://github.com/freescout-helpdesk/freescout/issues/870#issuecomment-786477909
+    | https://github.com/freescout-help-desk/freescout/issues/5666
     |
     |-------------------------------------------------------------------------
     */
-    'no_retry_mail_errors'    => env('APP_NO_RETRY_MAIL_ERRORS', '(no valid recipients|does not comply with RFC|message file too big|malformed address)'),
+    'no_retry_mail_errors'    => env('APP_NO_RETRY_MAIL_ERRORS', '(no valid recipients|does not comply with RFC|message file too big|malformed address|message size|message too large|size exceeded)'),
 
     /*
     |--------------------------------------------------------------------------
@@ -351,11 +367,39 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Open links in a new browser tab.
+    |
+    | If enabled, the following links get target="_blank":
+    | - conversations in Search results,
+    | - all links inside conversations (not only external ones).
+    |-------------------------------------------------------------------------
+    */
+    'open_links_in_new_tab'    => env('APP_OPEN_LINKS_IN_NEW_TAB', false),
+
+    /*
+    |--------------------------------------------------------------------------
     | Use date from mail header on fetching.
     |
     |-------------------------------------------------------------------------
     */
     'use_mail_date_on_fetching'    => env('APP_USE_MAIL_DATE_ON_FETCHING', false),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Trusted internal email domains (comma separated, for example: company.com).
+    |
+    | Replies to an existing conversation from members of a group (Google Group,
+    | distribution list) the customer wrote to are not linked to the conversation,
+    | as the sender is not listed in it. If the sender's email is on one of these
+    | domains and someone on the customer side of the conversation has an address
+    | on the same domain, the reply is added to the conversation, but it does not
+    | change the conversation's customer or CC.
+    | https://github.com/freescout-help-desk/freescout/issues/5898
+    |
+    | Empty by default: only the senders listed in the conversation are accepted.
+    |-------------------------------------------------------------------------
+    */
+    'trusted_reply_domains'    => array_values(array_filter(array_map('trim', explode(',', strtolower((string)env('APP_TRUSTED_REPLY_DOMAINS', '')))))),
 
     /*
     |--------------------------------------------------------------------------
@@ -377,6 +421,16 @@ return [
     */
     'fetching_bunch_size'    => env('APP_FETCHING_BUNCH_SIZE', 100),
 
+    /*
+    |--------------------------------------------------------------------------
+    | Do not save attachments which are identical to attachments
+    | already received in the conversation.
+    | https://github.com/freescout-help-desk/freescout/issues/5311
+    |
+    |-------------------------------------------------------------------------
+    */
+    'fetch_skip_duplicate_attachments'    => env('APP_FETCH_SKIP_DUPLICATE_ATTACHMENTS', false),
+
      /*
     |--------------------------------------------------------------------------
     | Dashboard path.
@@ -384,6 +438,35 @@ return [
     |-------------------------------------------------------------------------
     */
     'dashboard_path'    => env('APP_DASHBOARD_PATH', ''),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Conversation priority levels.
+    |
+    | Comma-separated list of "key:Name" or "key:Name:color" items.
+    | Key is a number from 1 to 255 (it is stored in the conversations table,
+    | so do not change the key of a level which is already in use),
+    | color is an optional hex color without "#".
+    | Example: "1:Low,2:Normal,3:High:f0ad4e,4:Urgent:d9534f"
+    |-------------------------------------------------------------------------
+    */
+    'priorities'        => env('APP_PRIORITIES', '1:Low:b8c2cc,2:Normal,3:High:d9770a,4:Urgent:d9534f'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Key of the priority level which is used for the conversations
+    | without the priority set. If the level does not exist,
+    | the first level from the list is used.
+    |-------------------------------------------------------------------------
+    */
+    'priority_default'  => env('APP_PRIORITY_DEFAULT', 2),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Show "Also send reply to customer by email" when replying to chat conversations.
+    |-------------------------------------------------------------------------
+    */
+    'chat_conversation_reply_by_email'  => env('APP_CHAT_CONVERSATION_REPLY_BY_EMAIL', true),
 
     /*
     |--------------------------------------------------------------------------
@@ -417,8 +500,12 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | When proxy is specified, all requests to external resources are made vie this proxy.
+    |
     | Enter your proxy address in .env file if freescout.net is not available from your server
-    | (access to freescout.net is required to obtain official modules)
+    | (access to freescout.net is required to obtain official modules).
+    |
+    | Example: https://123.45.67.89:4321
     |--------------------------------------------------------------------------
     */
     'proxy' => env('APP_PROXY', ''),
@@ -437,9 +524,9 @@ return [
     |-------------------------------------------------------------------------
     */
     // Should be set for curl and Guzzle.
-    'curl_timeout'         => env('APP_CURL_TIMEOUT', 40),
+    'curl_timeout'         => (int)env('APP_CURL_TIMEOUT', 40),
     // Should be set for Guzzle. Curl has default CURLOPT_CONNECTTIMEOUT=30 sec.
-    'curl_connect_timeout' => env('APP_CURL_CONNECTION_TIMEOUT', 30),
+    'curl_connect_timeout' => (int)env('APP_CURL_CONNECTION_TIMEOUT', 30),
     // CloudFlare may block requests without user agent.
     // Need to be set for curl. Guzzle sends it's own user agent: GuzzleHttp/6.3.3 curl/7.58.0 PHP/8.2.5
     'curl_user_agent'      => env('APP_CURL_USER_AGENT', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 7_1_4) AppleWebKit/603.26 (KHTML, like Gecko) Chrome/55.0.3544.220 Safari/534'),
@@ -475,25 +562,49 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Experimental feature allowing to specify users who can see only conversations 
-    | assigned to themselves. For such users only Mine folder shows actual number of conversations.
-    | This option does not affect admin users.
+    | Real-time updates (Polycast)
+    |--------------------------------------------------------------------------
+    | Every open browser tab sends a polling request to /polycast/receive.
     |
-    | The option should be specified as a comma separated list of user IDs which
-    | can be found in the their profile URL (/users/profile/7).
-    |
-    | Example: 7,5,31
+    | polycast_enabled: set to false to completely disable real-time updates
+    | (no /polycast/connect and /polycast/receive requests are sent).
+    | polycast_polling: polling interval in seconds (minimum 1).
+    | polycast_pause_hidden: do not poll while the browser tab is hidden.
+    | Browser notifications for hidden tabs are delayed until the tab is shown again.
     |-------------------------------------------------------------------------
     */
-    'show_only_assigned_conversations'    => env('APP_SHOW_ONLY_ASSIGNED_CONVERSATIONS', ''),
+    'polycast_enabled'      => env('APP_POLYCAST_ENABLED', true),
+    'polycast_polling'      => env('APP_POLYCAST_POLLING', 5),
+    'polycast_pause_hidden' => env('APP_POLYCAST_PAUSE_HIDDEN', false),
+
+    /*
+    |--------------------------------------------------------------------------
+    | "Spread the Word" dialog
+    |--------------------------------------------------------------------------
+    | A dialog asking to share a link to FreeScout is shown once to each
+    | administrator on the Dashboard. Set to false to never show it.
+    |-------------------------------------------------------------------------
+    */
+    'show_spread_the_word_dialog' => env('APP_SHOW_SPREAD_THE_WORD_DIALOG', true),
 
     /*
     |--------------------------------------------------------------------------
     | Limit non-admin users to only see customers with conversations
     | in mailboxes they are assigned to. This option does not affect admin users.
+    | 
+    | Before creating an Security Advisory make sure to read about this parameter in Guidelines:
+    | https://github.com/freescout-help-desk/freescout/security/policy
     |-------------------------------------------------------------------------
     */
     'limit_user_customer_visibility'    => env('APP_LIMIT_USER_CUSTOMER_VISIBILITY', false),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Treat Waiting Since column as "Time of the first unanswered customer message"
+    | instead of "Time of the last customer activity".
+    |-------------------------------------------------------------------------
+    */
+    'waiting_since_as_first_unanswered_customer_message'    => env('WAITING_SINCE_AS_FIRST_UNANSWERED_CUSTOMER_MESSAGE', false),
 
     /*
     |--------------------------------------------------------------------------
@@ -525,8 +636,8 @@ return [
     |--------------------------------------------------------------------------
     | When this option is enabled you may see an extra text below customer's replies, for example:
     |     On Thu, Jan 4, 2024 at 8:41 AM John Doe | Demo <test@example.org> wrote:
-    |
-    | But overall reply separation in this case is more reliable.
+    | No other reply separators are used in this case.
+    | When this option is enabled the overall reply separation is more reliable.
     |-------------------------------------------------------------------------
     */
     'alternative_reply_separation'    => env('APP_ALTERNATIVE_REPLY_SEPARATION', false),
@@ -550,6 +661,14 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Disable checking if visitor's browser supports CSP.
+    | It's NOT recommended to disable this check.
+    |--------------------------------------------------------------------------
+    */
+    'disable_browser_check' => env('APP_DISABLE_BROWSER_CHECK', ''),
+
+    /*
+    |--------------------------------------------------------------------------
     | If you get an error message saying that your browser doesn't support CSP,
     | list your User-Agent in this parameter (https://www.whatismybrowser.com/detect/what-is-my-user-agent/).
     | Use "|" symbol to separate multiple User-Agents.
@@ -557,6 +676,13 @@ return [
     |--------------------------------------------------------------------------
     */
     'allowed_user_agents' => env('APP_ALLOWED_USER_AGENTS', ''),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Show company name in the header.
+    |--------------------------------------------------------------------------
+    */
+    'show_company_name_in_header' => env('APP_SHOW_COMPANY_NAME_IN_HEADER', true),
 
     /*
     |--------------------------------------------------------------------------

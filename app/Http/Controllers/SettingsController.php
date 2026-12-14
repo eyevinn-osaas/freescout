@@ -136,6 +136,9 @@ class SettingsController extends Controller
                             'env' => 'APP_USER_PERMISSIONS',
                             'env_encode' => true,
                         ],
+                        'limit_user_customer_visibility' => [
+                            'env' => 'APP_LIMIT_USER_CUSTOMER_VISIBILITY',
+                        ],
                     ],
                 ];
                 break;
@@ -201,6 +204,7 @@ class SettingsController extends Controller
                     'next_ticket'          => (Option::get('next_ticket') >= Conversation::max('number') + 1) ? Option::get('next_ticket') : Conversation::max('number') + 1,
                     'custom_number'        => (int)config('app.custom_number'),
                     'user_permissions'     => User::getGlobalUserPermissions(),
+                    'limit_user_customer_visibility' => (int)config('app.limit_user_customer_visibility'),
                     'email_branding'       => Option::get('email_branding'),
                     'open_tracking'        => Option::get('open_tracking'),
                     'email_conv_history'   => config('app.email_conv_history'),
@@ -221,6 +225,7 @@ class SettingsController extends Controller
                     'mail_username'   => Option::get('mail_username', \Config::get('mail.username')),
                     'mail_password'   => \Helper::decrypt(Option::get('mail_password', \Config::get('mail.password'))),
                     'mail_encryption' => Option::get('mail_encryption', \Config::get('mail.encryption')),
+                    'mail_validate_cert' => Option::get('mail_validate_cert', true),
                     'fetch_schedule'  => config('app.fetch_schedule'),
                     //'use_mail_date_on_fetching'             => config('app.use_mail_date_on_fetching'),
                 ];
@@ -233,11 +238,13 @@ class SettingsController extends Controller
                     'alert_logs',
                     'alert_logs_names',
                     'alert_logs_period',
+                    'alert_logs_fetch_min_occurrences',
                     'subscription_defaults',
                 ], [
-                    'alert_logs_names'  => [],
-                    'alert_logs'        => config('app.alert_logs'),
-                    'alert_logs_period' => config('app.alert_logs_period'),
+                    'alert_logs_names'                 => [],
+                    'alert_logs'                       => config('app.alert_logs'),
+                    'alert_logs_period'                => config('app.alert_logs_period'),
+                    'alert_logs_fetch_min_occurrences' => \App\Console\Commands\LogsMonitor::FETCH_ERRORS_MIN_OCCURRENCES_DEFAULT,
                 ]);
                 break;
             default:
@@ -333,7 +340,12 @@ class SettingsController extends Controller
             if (isset($request->settings) && array_key_exists($option_name, $request->settings)) {
                 $option_value = $request->settings[$option_name];
 
-                if (!empty($settings_params[$option_name]['encrypt'])) {
+                // Do not encrypt empty values: ConvertEmptyStringsToNull option in Kernel.php turns
+                // an empty string into null, and encrypted null is decrypted as "N;".
+                if (!empty($settings_params[$option_name]['encrypt'])
+                    && $option_value !== null
+                    && $option_value !== ''
+                ) {
                     $option_value = encrypt($option_value);
                 }
 

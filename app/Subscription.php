@@ -16,10 +16,12 @@ class Subscription extends Model
     // Changing ticket status does not fire event
     const EVENT_TYPE_NEW = 1;
     const EVENT_TYPE_ASSIGNED = 2;
+    // This event type exists but not used anywhere for now.
     const EVENT_TYPE_UPDATED = 3;
     const EVENT_TYPE_CUSTOMER_REPLIED = 4;
     const EVENT_TYPE_USER_REPLIED = 5;
     const EVENT_TYPE_USER_ADDED_NOTE = 6;
+    const EVENT_TYPE_USER_MOVED = 7;
 
     // Events
     // Notify me when…
@@ -187,6 +189,7 @@ class Subscription extends Model
 
         switch ($event_type) {
             case self::EVENT_TYPE_NEW:
+            case self::EVENT_TYPE_USER_MOVED:
                 $events[] = self::EVENT_NEW_CONVERSATION;
                 break;
 
@@ -221,7 +224,7 @@ class Subscription extends Model
 
         // Check if assigned user changed
         $user_changed = false;
-        if ($event_type != self::EVENT_TYPE_ASSIGNED && $event_type != self::EVENT_TYPE_NEW) {
+        if (!in_array($event_type, [self::EVENT_TYPE_ASSIGNED, self::EVENT_TYPE_NEW, self::EVENT_TYPE_USER_MOVED])) {
             if ($thread->type == Thread::TYPE_LINEITEM && $thread->action_type == Thread::ACTION_TYPE_USER_CHANGED) {
                 $user_changed = true;
             } elseif ($prev_thread) {
@@ -243,7 +246,7 @@ class Subscription extends Model
         $events = array_unique($events);
 
         // Detect subscribed users
-        if (!$mailbox_user_ids) {
+        if ($mailbox_user_ids === null) {
             $mailbox_user_ids = $conversation->mailbox->userIdsHavingAccess();
         }
 
@@ -255,7 +258,7 @@ class Subscription extends Model
 
         // Filter subscribers
         foreach ($subscriptions as $i => $subscription) {
-            // Actions on conversation where user is assignee
+            // Actions on conversation where user must be assignee
             if (in_array($subscription->event, [self::EVENT_CONVERSATION_ASSIGNED_TO_ME, self::EVENT_CUSTOMER_REPLIED_TO_MY, self::EVENT_USER_REPLIED_TO_MY]) 
                 && ($conversation->user_id != $subscription->user_id && !\Eventy::filter('subscription.is_user_assignee', false, $subscription, $conversation))
             ) {
@@ -285,8 +288,11 @@ class Subscription extends Model
             //}
             
             // https://github.com/freescout-helpdesk/freescout/issues/3843#issuecomment-1974811457
+            // Users who can see only assigned conversations are notified
+            // only if they are assignees (unless hook allows it).
             if ($conversation->user_id != $subscription->user_id
                 && $subscription->user->canSeeOnlyAssignedConversations()
+                && !\Eventy::filter('subscription.is_only_assigned_user_allowed', false, $subscription, $conversation)
             ) {
                 continue;
             }
@@ -316,17 +322,29 @@ class Subscription extends Model
 
         // Collect into notify array information about all users who need to be notified
         foreach (self::$occurred_events as $event) {
-            // Get mailbox users ids
-            $mailbox_user_ids = [];
+            // Get mailbox users ids (from previous $notify record).
+            /*$mailbox_user_ids = null;
             foreach (self::$mediums as $medium) {
                 if (!empty($notify[$medium])) {
-                    foreach ($notify[$medium] as $conversation_id => $notify_info) {
-                        if ($notify_info['conversation']->mailbox_id == $event['conversation']->mailbox_id) {
-                            $mailbox_user_ids = $notify_info['mailbox_user_ids'];
+                    foreach ($notify[$medium] as $conversation_id => $notify_row) {
+                        if ($notify_row['conversation']->mailbox_id == $event['conversation']->mailbox_id) {
+                            $mailbox_user_ids = $notify_row['mailbox_user_ids'];
                             break 2;
                         }
                     }
                 }
+            }
+            if ($mailbox_user_ids === null) {
+                $mailbox_user_ids = $event['conversation']->mailbox->userIdsHavingAccess();
+            }*/
+            $mailbox_user_ids = $event['conversation']->mailbox->userIdsHavingAccess();
+
+            // When conversation is moved to another mailbox
+            // notify only users NOT having access to the original mailbox.
+            // https://github.com/freescout-help-desk/freescout/issues/5580
+            if ($event['event_type'] == self::EVENT_TYPE_USER_MOVED && !empty($event['extra_data']['from_mailbox'])) {
+                $original_mailbox_user_ids = $event['extra_data']['from_mailbox']->userIdsHavingAccess();
+                $mailbox_user_ids = array_diff($mailbox_user_ids, $original_mailbox_user_ids);
             }
 
             // Get users and threads from previous results to avoid repeated SQL queries.
@@ -364,7 +382,7 @@ class Subscription extends Model
                         'users'            => array_unique(array_merge($users[$medium] ?? [], $medium_users_to_notify)),
                         'conversation'     => $event['conversation'],
                         'threads'          => $threads,
-                        'mailbox_user_ids' => $mailbox_user_ids,
+                        //'mailbox_user_ids' => $mailbox_user_ids,
                     ];
                 }
             }
@@ -384,15 +402,30 @@ class Subscription extends Model
             || !empty($notify[self::MEDIUM_BROWSER])
             || !empty($notify[self::MEDIUM_MENU])
         ) {
+            // https://github.com/freescout-help-desk/freescout/issues/5491
+            $notify_menu = [];
             if (!empty($notify[self::MEDIUM_EMAIL])) {
                 $notify_menu = $notify[self::MEDIUM_EMAIL] ?? [];
-            } else {
-                $notify_menu = $notify[self::MEDIUM_BROWSER] ?? [];
             }
-            $notify_menu = $notify_menu + ($notify[self::MEDIUM_MENU] ?? []);
+            // Merge users per conversation, otherwise menu-only recipients
+            // are dropped when someone else gets an email or browser notification.
+            // https://github.com/freescout-help-desk/freescout/issues/5758
+            foreach ([self::MEDIUM_BROWSER, self::MEDIUM_MENU] as $medium) {
+                foreach ($notify[$medium] ?? [] as $conversation_id => $notify_info) {
+                    if (empty($notify_menu[$conversation_id])) {
+                        $notify_menu[$conversation_id] = $notify_info;
+                    } else {
+                        $notify_menu[$conversation_id]['users'] = collect($notify_menu[$conversation_id]['users'])
+                            ->merge($notify_info['users'])->unique('id')->values()->all();
+                    }
+                }
+            }
+            //$notify_menu = $notify_menu + ($notify[self::MEDIUM_MENU] ?? []);
+
             foreach ($notify_menu as $notify_info) {
                 $website_notification = new WebsiteNotification($notify_info['conversation'], self::chooseThread($notify_info['threads']));
                 $website_notification->delay($delay);
+
                 \Notification::send($notify_info['users'], $website_notification);
             }
         }
@@ -440,6 +473,8 @@ class Subscription extends Model
      */
     public static function chooseThread($threads)
     {
+        //$last_meaningful_thread = null;
+
         $actions_types = [
             Thread::ACTION_TYPE_USER_CHANGED,
         ];
@@ -448,21 +483,31 @@ class Subscription extends Model
             if ($thread->type == Thread::TYPE_LINEITEM && !in_array($thread->action_type, $actions_types)) {
                 continue;
             } else {
+                // if (!$last_meaningful_thread) {
+                //     $last_meaningful_thread = $thread;
+                // }
+
+                // // Make sure that user is not Deleted to filter out automatic messages.
+                // if (($thread->isUserMessage() || $thread->isNote()) && $thread->created_by_user && $thread->created_by_user->isDeleted()) {
+                //     continue;
+                // }
                 return $thread;
             }
         }
+        //return $last_meaningful_thread ?? $threads[0];
         return $threads[0];
     }
 
     /**
      * Remember event type to process in ProcessSubscriptionEvents middleware on terminate.
      */
-    public static function registerEvent($event_type, $conversation, $caused_by_user_id, $process_now = false)
+    public static function registerEvent($event_type, $conversation, $caused_by_user_id, $extra_data = [], $process_now = false)
     {
         self::$occurred_events[] = [
             'event_type'        => $event_type,
             'conversation'      => $conversation,
             'caused_by_user_id' => $caused_by_user_id,
+            'extra_data'        => $extra_data,
         ];
 
         // Automatically add EVENT_TYPE_UPDATED
@@ -471,6 +516,7 @@ class Subscription extends Model
                 'event_type'        => self::EVENT_TYPE_UPDATED,
                 'conversation'      => $conversation,
                 'caused_by_user_id' => $caused_by_user_id,
+                'extra_data'        => $extra_data,
             ];
         }
         if ($process_now) {

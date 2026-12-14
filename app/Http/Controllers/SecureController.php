@@ -35,7 +35,17 @@ class SecureController extends Controller
         // Sort by name.
         $mailboxes = \Eventy::filter('dashboard.mailboxes', $mailboxes->sortBy('name'));
 
-        return view('secure/dashboard', ['mailboxes' => $mailboxes]);
+        // Show "Spread the Word" dialog to the user only once.
+        $show_spread_the_word_dialog = false;
+        if ($user->shouldShowSpreadTheWordDialog()) {
+            $user->markSpreadTheWordDialogShown();
+            $show_spread_the_word_dialog = true;
+        }
+
+        return view('secure/dashboard', [
+            'mailboxes'                   => $mailboxes,
+            'show_spread_the_word_dialog' => $show_spread_the_word_dialog,
+        ]);
     }
 
     /**
@@ -217,14 +227,24 @@ class SecureController extends Controller
 
         if (!$response['msg']) {
 
-            $upload = Helper::uploadFile($request->file);
-            $filename = basename($upload);
+            $uploaded_file_path = '';
+            try {
+                $uploaded_file_path = Helper::uploadFile($request->file);
+            } catch (\Exception $e) {
+                if ($e->getCode() == \Helper::EXCEPTION_NOT_ALLOWED_FILE_EXTENSION) {
+                    $response['msg'] = $e->getMessage();
+                }
+            }
 
-            if ($upload) {
-                $response['status'] = 'success';
-                $response['url'] = Helper::uploadedFileUrl($filename);
-            } else {
-                $response['msg'] = __('Error occurred uploading file');
+            if (!$response['msg']) {
+                $filename = basename($uploaded_file_path);
+
+                if ($uploaded_file_path) {
+                    $response['status'] = 'success';
+                    $response['url'] = Helper::uploadedFileUrl($filename);
+                } else {
+                    $response['msg'] = __('Error occurred uploading file');
+                }
             }
         }
 

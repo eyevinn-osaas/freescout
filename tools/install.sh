@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # This will install everything required to run a basic FreeScout installation.
 # This should be run on a clean Ubuntu server.
@@ -167,20 +167,28 @@ sudo echo 'server {
         access_log off;
         try_files $uri $uri/ /index.php?$query_string;
     }
+    # Short expiration for .css and .js files
     location ~* ^/(?:css|js)/.*\.(?:css|js)$ {
         expires 2d;
         access_log off;
         add_header Cache-Control "public, must-revalidate";
+        # For non-static content application adds nosniff by itself
+        add_header X-Content-Type-Options "nosniff";
     }
+    # Force /storage/* files to be downloaded instead of showing them in the browser.
     # The list should be in sync with /storage/app/public/uploads/.htaccess and /config/app.php
     location ~* ^/storage/.*\.((?!(jpg|jpeg|jfif|pjpeg|pjp|apng|bmp|gif|ico|cur|png|tif|tiff|webp|pdf|txt|diff|patch|json|mp3|wav|ogg|wma)).)*$ {
         add_header Content-disposition "attachment; filename=$2";
+        add_header X-Content-Type-Options "nosniff";
         default_type application/octet-stream;
-    }   
-    location ~* ^/(?:css|fonts|img|installer|js|modules|[^\\\]+\..*)$ {
+    }
+    # Long expiration for files in /storage or any files having dot in their names
+    location ~* ^/(storage/|.*\.).*$ {
         expires 1M;
         access_log off;
         add_header Cache-Control "public";
+        # For non-static content application adds nosniff by itself
+        add_header X-Content-Type-Options "nosniff";
     }
     location ~ /\. {
         deny  all;

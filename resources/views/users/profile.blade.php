@@ -83,7 +83,7 @@
                         <label for="last_name" class="col-sm-2 control-label">{{ __('Last Name') }}</label>
 
                         <div class="col-sm-6">
-                            <input id="last_name" type="text" class="form-control input-sized" name="last_name" value="{{ old('last_name', $user->last_name) }}" maxlength="30" required autofocus>
+                            <input id="last_name" type="text" class="form-control input-sized" name="last_name" value="{{ old('last_name', $user->last_name) }}" maxlength="30">
 
                             @include('partials/field_error', ['field'=>'last_name'])
                         </div>
@@ -185,6 +185,21 @@
                         </div>
                     </div>
 
+                    @if (!$user->isAdmin() && Auth::user()->isAdmin())
+                        <div class="form-group">
+                            <label for="only_assigned_tickets" class="col-sm-2 control-label">{{ __('Conversations') }}</label>
+
+                            <div class="col-sm-6">
+
+                                <div class="controls">
+                                    <label for="only_assigned_tickets" class="checkbox inline plain">
+                                        <input type="checkbox" name="only_assigned_tickets" value="1" id="only_assigned_tickets" @if (old('only_assigned_tickets', $user->hasPermission(\App\User::PERM_ONLY_ASSIGNED_TICKETS)))checked="checked"@endif> <span class="text-help">{{ $user->getUserPermissionName(\App\User::PERM_ONLY_ASSIGNED_TICKETS) }}</span>
+                                    </label>
+                                </div>
+                            </div>
+                        </div>
+                    @endif
+
                     @action('user.edit.before_photo', $user)
 
                     <div class="form-group{{ $errors->has('photo_url') ? ' has-error' : '' }}">
@@ -257,6 +272,12 @@
                     </div>
                 @endforeach
             </form>
+            @if (!Auth::user()->isDummyPassword())
+                <div class="col-sm-12 text-large margin-top">{{ __('Please confirm your password:') }}</div>
+                <div class="col-sm-6 col-sm-offset-3 margin-top-10">
+                    <input type="password" class="form-control delete-user-pass" autocomplete="current-password" />
+                </div>
+            @endif
             <div class="col-sm-12 text-large margin-top">{!! __h("If you are sure, type :delete and click the red button.", ['delete' => '<span class="text-danger">DELETE</span>']) !!}</div>
             <div class="col-sm-6 col-sm-offset-3 margin-top-10 margin-bottom">
                 <div class="input-group">

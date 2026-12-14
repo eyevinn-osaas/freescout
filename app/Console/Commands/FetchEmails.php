@@ -10,6 +10,7 @@ use App\Events\ConversationCustomerChanged;
 use App\Events\CustomerCreatedConversation;
 use App\Events\CustomerReplied;
 use App\Events\UserReplied;
+use App\Jobs\SendEmailReplyError;
 use App\Mailbox;
 use App\Misc\Mail;
 use App\Option;
@@ -114,7 +115,7 @@ class FetchEmails extends Command
         );
 
         foreach ($this->mailboxes as $mailbox) {
-            if (!$mailbox->isInActive()) {
+            if (!$mailbox->isInActive() || !$mailbox->isActive()) {
                 continue;
             }
             if ($mailboxIds !== [] && !in_array($mailbox->id, $mailboxIds, true)) {
@@ -140,7 +141,7 @@ class FetchEmails extends Command
                 // (when there are many mailboxes for example),
                 // we increase connection sleep time and retry after sleep.
                 // https://github.com/freescout-help-desk/freescout/issues/4227
-                if (trim($e->getMessage()) == 'connection setup failed') {
+                if (\Str::startsWith($e->getMessage(), 'connection setup failed')) {
                     $sleep += 500000;
 
                     usleep(self::MAX_SLEEP);
@@ -181,7 +182,9 @@ class FetchEmails extends Command
         }
 
         if ($successfully && count($this->mailboxes)) {
-            Option::set('fetch_emails_last_successful_run', $now);
+            // Save the finish time, not the start time, as fetching may take long.
+            // https://github.com/freescout-help-desk/freescout/issues/5770
+            Option::set('fetch_emails_last_successful_run', time());
         }
 
         // Middleware Terminate handler is not launched for commands,
@@ -225,11 +228,22 @@ class FetchEmails extends Command
         } catch (\Exception $e) {
             $error = $e->getMessage();
 
-            // POP3 uses LegacyProtocol.php
+            // For POP3. Before it used LegacyProtocol.php.
+            // Keeping it in case PopProtocol.php also throws such error.
             // https://github.com/freescout-helpdesk/freescout/issues/4060
             if ($error && \Str::startsWith($error, 'Mailbox is empty')) {
                 $this->line('['.date('Y-m-d H:i:s').'] Fetched: 0');
                 return;
+            }
+
+            // Retry one transient TLS handshake failure.
+            // https://github.com/freescout-help-desk/freescout/pull/5626
+            if ($error
+                && \Str::startsWith($error, 'connection failed - stream_socket_client(): SSL operation failed')
+                && stripos($error, 'SSL routines::wrong version number') !== false
+            ) {
+                usleep(self::MAX_SLEEP);
+                $client->connect();
             } else {
                 throw $e;
             }
@@ -246,11 +260,22 @@ class FetchEmails extends Command
             try {
                 $folder = \MailHelper::getImapFolder($client, $folder_name);
             } catch (\Exception $e) {
+                // If the stream has timed out there is no point in asking about other folders.
+                // https://github.com/freescout-help-desk/freescout/issues/5724
+                if ($this->isStreamTimeout($e->getMessage())) {
+                    $this->logError('Folder: '.$folder_name.'; Error: '.$e->getMessage());
+                    $folders = [];
+                    break;
+                }
                 // Just log error and continue.
                 $this->error('['.date('Y-m-d H:i:s').'] IMAP folder ('.$folder_name.') not found on the mail server: '.$e->getMessage());
             }
 
-            if ($folder) {
+            if ($folder && !empty($folder->no_select)) {
+                // Container folders like "[Gmail]" can not be selected, so there is nothing to fetch.
+                // https://github.com/freescout-help-desk/freescout/issues/5786
+                $this->line('['.date('Y-m-d H:i:s').'] IMAP folder can not be selected on the mail server (\\Noselect), skipping: '.$folder_name);
+            } elseif ($folder) {
                 $folders[] = $folder;
             } else {
                 $this->line('['.date('Y-m-d H:i:s').'] IMAP folder not found on the mail server: '.$folder_name);
@@ -273,8 +298,52 @@ class FetchEmails extends Command
 
             // Requesting emails by bunches allows to fetch large amounts of emails
             // without problems with memory.
-            $page = 0;
-            do {
+            //
+            // Compute how many bunches to fetch from a plain IMAP SEARCH count up
+            // front, instead of driving the loop off the per-bunch materialized count.
+            // That avoids two bugs:
+            //  (1) Silent loss of the NEWEST emails (#4624): a single message that fails
+            //      to materialize in a batch fetch makes a bunch come back short; the old
+            //      `while (count($messages) == $page_size)` then stopped before fetching
+            //      the later bunches. With fetch_order='asc' those later bunches hold the
+            //      newest emails, so they were dropped silently.
+            //  (2) Looping "until an empty page" instead would fetch one page past the
+            //      end, and the IMAP layer throws "Array to string conversion" when asked
+            //      to fetch an empty UID list.
+            // Webklex Query::limit()/forPage() are 1-indexed, so pages start at 1.
+            //
+            // NOTE: this assumes a stable search set across pages (fetch_unseen=0). With
+            // fetch_unseen=1, processMessage() marks messages \Seen mid-loop, shrinking
+            // the unseen set between pages and shifting forPage() — a separate,
+            // pre-existing drift (#4047), not addressed here.
+            try {
+                $count_query = $folder->query()->since(now()->subDays($this->option('days')))->leaveUnread();
+                if ($unseen) {
+                    $count_query->unseen();
+                }
+                if ($no_charset) {
+                    $count_query->setCharset(null);
+                }
+                $total_messages = $count_query->count();
+            } catch (\Exception $e) {
+                // If the SEARCH count fails (e.g. charset issues on some servers), fall
+                // back to a single bunch so we never silently fetch nothing. The
+                // per-bunch charset retry below still recovers the rest on such servers.
+                $this->logError('Folder: '.$folder->name.'; Count error: '.$e->getMessage());
+
+                // The stream has timed out: do not reuse the dead socket for fetching messages,
+                // it would just wait for another full timeout. Give up on this mailbox,
+                // the next fetch run will retry.
+                // https://github.com/freescout-help-desk/freescout/issues/5724
+                if ($this->isStreamTimeout($e->getMessage())) {
+                    break;
+                }
+
+                $total_messages = $page_size;
+            }
+            $total_pages = ($page_size > 0) ? (int) ceil($total_messages / $page_size) : 1;
+
+            for ($page = 1; $page <= $total_pages; $page++) {
                 // Get messages.
                 $last_error = '';
                 $messages = collect([]);
@@ -289,13 +358,18 @@ class FetchEmails extends Command
                     }
                     $messages_query->limit($page_size, $page);
 
-                    $messages = $messages_query->get();
+                    $messages = $this->getMessages($messages_query, $folder, $mailbox, $unseen, $no_charset);
 
-                    if (method_exists($client, 'getLastError')) {
-                        $last_error = $client->getLastError();
-                    }
+                    $last_error = $client->getLastError();
                 } catch (\Exception $e) {
                     $last_error = $e->getMessage().'; File: '.$e->getFile().' ('.$e->getLine().')'.')';
+                }
+
+                // The stream has timed out: stop working with this mailbox.
+                // https://github.com/freescout-help-desk/freescout/issues/5724
+                if ($last_error && $this->isStreamTimeout($last_error)) {
+                    $this->logError('Folder: '.$folder->name.'; Error: '.$last_error);
+                    break 2;
                 }
 
                 if ($last_error && stristr($last_error, 'The specified charset is not supported')) {
@@ -306,19 +380,16 @@ class FetchEmails extends Command
                     if ($unseen) {
                         $messages_query->unseen();
                     }
-                    $messages = $messages_query->get();
-
                     $no_charset = true;
-                    if (count($client->getErrors()) > $errors_count) {
-                        $last_error = $client->getLastError();
-                    } else {
-                        $last_error = null;
-                    }
+
+                    $messages = $this->getMessages($messages_query, $folder, $mailbox, $unseen, $no_charset);
+
+                    $last_error = $client->getLastError();
                 }
 
                 if ($last_error && !\Str::startsWith($last_error, 'Mailbox is empty')) {
                     // Throw exception for INBOX only
-                    if ($folder->name == 'INBOX' && !$messages) {
+                    if ($folder->name == 'INBOX' && $messages->isEmpty()) {
                         throw new \Exception($last_error, 1);
                     } else {
                         $this->error('['.date('Y-m-d H:i:s').'] '.$last_error);
@@ -339,11 +410,105 @@ class FetchEmails extends Command
                     $dest_mailbox = \Eventy::filter('fetch_emails.mailbox_to_save_message', $mailbox, $folder);
                     $this->processMessage($message, $message_id, $dest_mailbox, $this->mailboxes);
                 }
-                $page++;
-            } while (count($messages) == $page_size);
+            }
         }
 
         $client->disconnect();
+    }
+
+    /**
+     * When fetching all messages (not only unseen) fetch headers first
+     * and download bodies only for messages which have not been fetched before.
+     * Otherwise each fetch downloads all the bodies and attachments for the fetching period
+     * which may exceed mail server bandwidth limits (Gmail: "BYE [OVERQUOTA]").
+     * POP3 always fetches whole messages, so headers are prefetched for IMAP only.
+     */
+    public function getMessages($messages_query, $folder, $mailbox, $unseen, $no_charset)
+    {
+        if ($unseen || $mailbox->in_protocol != Mailbox::IN_PROTOCOL_IMAP) {
+            return $messages_query->get();
+        }
+
+        $headers = $messages_query->setFetchBody(false)->get();
+
+        $dest_mailbox = \Eventy::filter('fetch_emails.mailbox_to_save_message', $mailbox, $folder);
+
+        $uids = [];
+        foreach ($headers as $header) {
+            if ($this->isFetchedBefore($header, $dest_mailbox)) {
+                // Same as processMessage() does for messages fetched before.
+                $this->setSeen($header, $dest_mailbox);
+            } else {
+                $uids[] = $header->getUid();
+            }
+        }
+
+        $skipped = count($headers) - count($uids);
+        if ($skipped) {
+            $this->line('['.date('Y-m-d H:i:s').'] Skipped messages fetched before: '.$skipped);
+        }
+
+        if (!$uids) {
+            return collect([]);
+        }
+
+        // Fetch bodies the same way as above, so that messages
+        // are keyed by Message-ID exactly as without headers prefetching.
+        $bodies_query = $folder->query()->whereUidIn($uids)->leaveUnread();
+        if ($no_charset) {
+            $bodies_query->setCharset(null);
+        }
+
+        return $bodies_query->get();
+    }
+
+    /**
+     * Check by headers only if processMessage() would skip the message as fetched before.
+     * When in doubt return false, so that the message is fully fetched and processed.
+     */
+    public function isFetchedBefore($message, $mailbox)
+    {
+        // Artificial Message-ID is generated from the message body.
+        $message_id = (string)$message->getMessageId();
+        if (!$message_id) {
+            return false;
+        }
+
+        // Message-ID of Jira messages may be changed in processMessage().
+        if (preg_replace('/^(JIRA\.\d+\.\d+)\..*(@Atlassian.JIRA)/', '\1\2', $message_id) != $message_id) {
+            return false;
+        }
+
+        $thread = Thread::where('message_id', $message_id)->first();
+        if (!$thread) {
+            return false;
+        }
+
+        if (self::isNewEmailWithSameMessageId($thread->headers, $this->headerToStr($message->getHeader()))) {
+            return false;
+        }
+
+        if (!$thread->conversation || $thread->conversation->mailbox_id == $mailbox->id) {
+            return true;
+        }
+
+        // The message has been fetched into another mailbox.
+        $recipients = array_merge(
+            $this->formatEmailList($message->getTo()),
+            $this->formatEmailList($message->getCc())
+        );
+        if (in_array(Email::sanitizeEmail($mailbox->email), $recipients)
+            && !\MailHelper::isFsMessageId($thread->message_id)
+        ) {
+            return true;
+        }
+
+        // processMessage() imports a copy of the message having an artificial Message-ID.
+        if (!strstr($message_id, '@')) {
+            return false;
+        }
+
+        return Thread::where('message_id', \MailHelper::generateMessageId($message_id, $mailbox->id.$message_id))->exists();
     }
 
     public function processMessage($message, $message_id, $mailbox, $mailboxes, $extra = false)
@@ -372,6 +537,7 @@ class FetchEmails extends Command
             }*/
 
             if ($from) {
+                // Also sanitizes email address.
                 $from = $this->formatEmailList($from);
             }
 
@@ -381,6 +547,16 @@ class FetchEmails extends Command
                 return;
             } else {
                 $from = $from[0];
+            }
+
+            // Sender of an agent's reply must be verified by the From header.
+            $user_from = '';
+            $from_header = $message->getFrom();
+            if ($from_header) {
+                $from_header = $this->formatEmailList($from_header);
+                if (!empty($from_header[0])) {
+                    $user_from = $from_header[0];
+                }
             }
 
             // Message-ID can be empty.
@@ -421,9 +597,10 @@ class FetchEmails extends Command
                     $this->formatEmailList($message->getCc())
                 );
 
-                // Check if the duplicate originates from FreeScout
+                // $is_outbound_from_fs is needed to fetch messages sent from one FreeScout mailbox to another.
                 // https://github.com/freescout-help-desk/freescout/issues/5368#issuecomment-4309140388
                 $is_outbound_from_fs = \MailHelper::isFsMessageId($duplicate_message_id->message_id);
+
                 if ((!in_array(Email::sanitizeEmail($mailbox->email), $recipients) || $is_outbound_from_fs)
                     // Make sure that previous email has been imported into other mailbox.
                     && $duplicate_message_id->conversation
@@ -434,11 +611,28 @@ class FetchEmails extends Command
                 }
             }
 
-            // Gnerate artificial Message-ID if importing same email into several mailboxes.
-            if ($extra) {
+            // Is this a new email having the same Message-ID.
+            // https://github.com/freescout-help-desk/freescout/issues/5591
+            $new_email_with_same_message_id = false;
+            if (!$extra && $duplicate_message_id) {
+                if (self::isNewEmailWithSameMessageId(
+                    $duplicate_message_id->headers,
+                    $this->headerToStr($message->getHeader())
+                )) {
+                    $new_email_with_same_message_id = true;
+                }
+            }
+
+            // Gnerate artificial Message-ID if importing same email into several mailboxes
+            // or this is a new email having the same Message-ID.
+            if ($extra || $new_email_with_same_message_id) {
                 // Generate artificial Message-ID.
                 $message_id = \MailHelper::generateMessageId(strstr($message_id, '@') ? $message_id : $from, $mailbox->id.$message_id);
+
                 $this->line('['.date('Y-m-d H:i:s').'] Generated artificial Message-ID: '.$message_id);
+
+                // https://github.com/freescout-help-desk/freescout/issues/5434
+                $duplicate_message_id = Thread::where('message_id', $message_id)->first();
             }
 
             // Check if message already fetched.
@@ -451,6 +645,11 @@ class FetchEmails extends Command
             // Detect prev thread
             $is_reply = false;
             $prev_thread = null;
+            // The previous thread was found by an unsigned Message-ID and the sender is not listed
+            // in the conversation, but has an address on the same domain as the customer side
+            // (a member of a group the customer wrote to): the customer and CC must not be changed.
+            // https://github.com/freescout-help-desk/freescout/issues/5898
+            $prev_thread_restricted = false;
             $user_id = null;
             $user = null; // for user reply only
             $message_from_customer = true;
@@ -554,14 +753,26 @@ class FetchEmails extends Command
 
             if ($is_bounce && !$bounced_message_id) {
                 foreach ($attachments as $attachment_msg) {
-                    // 7.3.1 The Message/rfc822 (primary) subtype. A Content-Type of "message/rfc822" indicates that the body contains an encapsulated message, with the syntax of an RFC 822 message
-                    if ($attachment_msg->content_type == 'message/rfc822') {
+                    // message/rfc822: 7.3.1 The Message/rfc822 (primary) subtype.
+                    // A Content-Type of "message/rfc822" indicates that the body contains an encapsulated message,
+                    // with the syntax of an RFC 822 message.
+                    // 
+                    // text/rfc822-headers: https://github.com/freescout-help-desk/freescout/issues/5583
+                    if (in_array($attachment_msg->content_type, ['message/rfc822', 'text/rfc822-headers'])) {
                         $bounced_message_id = \MailHelper::getHeader($attachment_msg->getContent(), 'message_id');
                         if ($bounced_message_id) {
                             break;
                         }
                     }
                 }
+            }
+
+            // Webklex/php-imap returns object instead of a string.
+            $subject = $message->getSubject()."";
+
+            // Convert subject encoding
+            if (preg_match('/=\?[a-z\d-]+\?[BQ]\?.*\?=/i', $subject)) {
+                $subject = \Helper::iconvMimeDecode($subject);
             }
 
             // Add to prev messaged IDs auto-generated Message-IDs.
@@ -578,15 +789,41 @@ class FetchEmails extends Command
             foreach ($prev_message_ids as $i => $prev_message_id) {
 
                 $is_reply = false;
+                // Becomes true only if previous thread has been found by a Message-ID
+                // signed by FreeScout (hash is verified).
+                $prev_thread_verified = false;
+                $prev_thread_restricted = false;
                 if (!$prev_message_id) {
                     continue;
                 }
                 // Is it a message from Customer or User replied to the notification
-                preg_match('/^'.$this->formatMessageIdPrefix(\MailHelper::MESSAGE_ID_PREFIX_NOTIFICATION)."\-(\d+)\-(\d+)\-/", $prev_message_id, $m);
+                preg_match('/^'.$this->formatMessageIdPrefix(\MailHelper::MESSAGE_ID_PREFIX_NOTIFICATION)."\-(\d+)\-(\d+)\-([a-z0-9]+)/", $prev_message_id, $m);
 
                 if (!$is_bounce && !empty($m[1]) && !empty($m[2])) {
-                    // Reply from User to the notification
+                    // Reply from User to the notification.
+                    $prev_thread_id = '';
+                    // Check hash.
+                    // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-6r38-6mcf-2ww3
+                    // The hash authenticates both thread ID and user ID.
+                    if (!empty($m[1]) && !empty($m[2]) && !empty($m[3])) {
+                        $message_id_hash = $m[3];
+                        if (strlen($message_id_hash) == 16) {
+                            if (\MailHelper::checkMessageIdHash($message_id_hash, \MailHelper::getNotificationMessageIdHash($m[1], $m[2]))) {
+                                $prev_thread_id = $m[1];
+                            }
+                        } else {
+                            // No backward compatibility for security reasons.
+                            //$prev_thread_id = $m[1];
+                        }
+                    }
+
+                    if (!$prev_thread_id) {
+                        $this->logError('Invalid hash in the Message-ID: '.$prev_message_id);
+                        $this->setSeen($message, $mailbox);
+                        return;
+                    }
                     $prev_thread = Thread::find($m[1]);
+
                     $user_id = $m[2];
                     $user = User::find($user_id);
                     $message_from_customer = false;
@@ -594,6 +831,12 @@ class FetchEmails extends Command
 
                     if (!$user) {
                         $this->logError('User not found: '.$user_id);
+                        $this->setSeen($message, $mailbox);
+                        return;
+                    }
+                    // Disabled and deleted users can not reply by email.
+                    if (!$user->isActive()) {
+                        $this->logError('User is not active and can not reply by email (ID: '.$user_id.')');
                         $this->setSeen($message, $mailbox);
                         return;
                     }
@@ -605,6 +848,14 @@ class FetchEmails extends Command
                         return;
                     }
                     $this->line('['.date('Y-m-d H:i:s').'] Message from: User');
+
+                    // The notified thread no longer exists. Stop here: going on to the next
+                    // Message-ID would keep $user and post the message as this user into
+                    // whatever conversation a later reference points to. The "previous thread
+                    // could not be determined" handling below informs the user.
+                    if (!$prev_thread) {
+                        break;
+                    }
                 } else {
                     // Message from Customer or User replied to his reply to notification
                     $this->line('['.date('Y-m-d H:i:s').'] Message from: Customer');
@@ -621,12 +872,12 @@ class FetchEmails extends Command
                         if (!empty($m[1]) && !empty($m[2])) {
                             $message_id_hash = $m[2];
                             if (strlen($message_id_hash) == 16) {
-                                if ($message_id_hash == \MailHelper::getMessageIdHash($m[1])) {
+                                if (\MailHelper::checkMessageIdHash($message_id_hash, \MailHelper::getMessageIdHash($m[1]))) {
                                     $prev_thread_id = $m[1];
                                 }
                             } else {
-                                // Backward compatibility.
-                                $prev_thread_id = $m[1];
+                                // Backward compatibility (deprecated).
+                                //$prev_thread_id = $m[1];
                             }
                         }
 
@@ -636,29 +887,46 @@ class FetchEmails extends Command
                             if (!empty($m[1]) && !empty($m[2])) {
                                 $message_id_hash = $m[2];
                                 if (strlen($message_id_hash) == 16) {
-                                    if ($message_id_hash == \MailHelper::getMessageIdHash($m[1])) {
+                                    if (\MailHelper::checkMessageIdHash($message_id_hash, \MailHelper::getMessageIdHash($m[1]))) {
                                         $prev_thread_id = $m[1];
                                     }
                                 } else {
-                                    // Backward compatibility.
-                                    $prev_thread_id = $m[1];
+                                    // Backward compatibility (deprecated).
+                                    //$prev_thread_id = $m[1];
                                 }
                             }
                         }
 
                         if ($prev_thread_id) {
                             $prev_thread = Thread::find($prev_thread_id);
+                            $prev_thread_verified = (bool)$prev_thread;
                         } else {
-                            // Customer replied to his own message
+                            // Customer replied to his own message.
+                            // Message-ID is not signed and is not a secret (it is delivered to all
+                            // recipients of the email), so the sender must be a participant
+                            // of the conversation. Otherwise anyone knowing a Message-ID
+                            // could hijack the conversation and replace its customer.
                             $prev_thread = Thread::where('message_id', $prev_message_id)->first();
+
+                            if ($prev_thread
+                                && !$this->isConversationParticipant($prev_thread->conversation, $from)
+                                && !$this->isConversationColleague($prev_thread->conversation, $from, $mailbox->getEmails())
+                            ) {
+                                $this->line('['.date('Y-m-d H:i:s').'] Sender '.$from.' is not a participant of the conversation found by unhashed Message-ID: '.$prev_message_id);
+                                $prev_thread = null;
+                            }
                         }
 
                         // Reply from user to his reply to the notification
                         if (!$prev_thread
-                            && ($prev_thread = Thread::where('message_id', $prev_message_id)->first())
-                            && $prev_thread->created_by_user_id
-                            && $prev_thread->created_by_user->hasEmail($from)
+                            && ($prev_thread_user = Thread::where('message_id', $prev_message_id)->first())
+                            && $prev_thread_user->created_by_user_id
+                            && $user_from
+                            && $prev_thread_user->created_by_user
+                            && $prev_thread_user->created_by_user->hasEmail($user_from)
                         ) {
+                            $prev_thread = $prev_thread_user;
+                            $user = $prev_thread->created_by_user;
                             $user_id = $user->id;
                             $message_from_customer = false;
                             $is_reply = true;
@@ -670,24 +938,24 @@ class FetchEmails extends Command
                 if (!empty($prev_thread)) {
                     $is_reply = true;
 
+                    // Reply from customer.
+                    //
                     // Make sure that prev_thread belongs to the current mailbox.
                     // Problems may arise when forwarding conversation for example.
-                    //
-                    // For replies to email notifications it's allowed to have prev_thread in
-                    // another mailbox as conversation can be moved.
-                    // https://github.com/freescout-helpdesk/freescout/issues/3455
                     if ($prev_thread && $message_from_customer) {
 
                         if ($prev_thread->conversation->mailbox_id != $mailbox->id) {
 
-                            // https://github.com/freescout-helpdesk/freescout/issues/2807
-                            // Behaviour of email sent to multiple mailboxes:
-                            // If a user from either mailbox replies, then a new conversation is created
-                            // in the other mailbox with another new conversation ID.
-                            // 
-                            // Try to get thread by generated message ID.
+                            // Try to get thread by artificial message ID.
                             if ($in_reply_to) {
 
+                                // If customer sends an email to multiple mailboxes:
+                                // - A conversation is created for each mailbox.
+                                // - An agent responds from each mailbox and includes other mailboxes in CC.
+                                // - The customer replies to each email.
+                                // https://github.com/freescout-help-desk/freescout/issues/5308
+
+                                // Is this a reply to the message with artificial Message-ID.
                                 $message_ids = [\MailHelper::generateMessageId($in_reply_to, $mailbox->id.$in_reply_to), $in_reply_to];
                                 $prev_thread_tmp = Thread::whereIn('message_id', $message_ids)->whereHas('conversation', function ($q) use ($mailbox) {
                                         $q->where('mailbox_id', $mailbox->id);
@@ -695,6 +963,7 @@ class FetchEmails extends Command
 
                                 if ($prev_thread_tmp) {
                                     $prev_thread = $prev_thread_tmp;
+                                    $prev_thread_verified = false;
                                 } elseif (\MailHelper::isGeneratedMessageId($prev_thread->message_id)) {
                                     // Try to extract the original Message-ID from the mismatched thread's raw headers
                                     // https://github.com/freescout-help-desk/freescout/issues/5308#issuecomment-4218652527
@@ -715,13 +984,42 @@ class FetchEmails extends Command
                                     }
                                     if ($correct_thread) {
                                         $prev_thread = $correct_thread;
+                                        $prev_thread_verified = false;
                                     }
                                     if (!$correct_thread) {
                                         $prev_thread = null;
                                     }
                                 } else {
-                                    $prev_thread = null;
+                                    // Prev Thread SHOULD BE PRESERVED in the following case:
+                                    // - Existing conversation is moved from Mailbox A to Mailbox B.
+                                    // - Customer replies to some earlier received reply from an agent.
+                                    // - The email is fetched into Mailbox A (as To in in the email points to Mailbox A).
+                                    // - The reply creates a new conversation in Mailbox A instead of 
+                                    //   being linked to the existing conversation in Mailbox B.
+                                    // https://github.com/freescout-help-desk/freescout/issues/5590
+                                    //
+                                    // Search for LINE_ITEM threads and check if this conversations
+                                    // was in Mailbox A at some point (action_data contains prev mailbox IDs).
+                                    $prev_mailbox_ids = Thread::where('conversation_id', $prev_thread->conversation_id)
+                                        //->where('state', Thread::STATE_PUBLISHED)
+                                        ->where('action_type', Thread::ACTION_TYPE_MOVED_FROM_MAILBOX)
+                                        ->pluck('action_data')
+                                        ->toArray();
+
+                                    if (!in_array($mailbox->id, $prev_mailbox_ids)) {
+                                        // Prev Thread has to be reset in the following case:
+                                        // - Customer sends an email to Mailbox A and B.
+                                        // - Support agent replies in Mailbox A and CCs Mailbox B.
+                                        // - Customer replies to this email keeping Mailbox B in copy.
+                                        // - Mailbox B fetches customer reply and sees that In-Reply-To is linked to a thread from Mailbox A
+                                        //   (as Message-ID of agent email contains -thread_id- in it and thread_id belongs to Mailbox A).
+                                        // - FreeScout links this agent's reply to the conversation in Mailbox A instead of creating a new
+                                        //   conversation in Mailbox B.
+                                        // https://github.com/freescout-help-desk/freescout/issues/5350
+                                        $prev_thread = null;
+                                    }
                                 }
+
                                 if (!$prev_thread) {
                                     $prev_thread = null;
                                     $is_reply = false;
@@ -730,6 +1028,47 @@ class FetchEmails extends Command
                                 $prev_thread = null;
                                 $is_reply = false;
                             }
+                        }
+
+                        // A thread found by an unhashed Message-ID must belong to a conversation
+                        // in which the sender participates (see above).
+                        if ($prev_thread && !$prev_thread_verified
+                            && !$this->isConversationParticipant($prev_thread->conversation, $from)
+                        ) {
+                            if ($this->isConversationColleague($prev_thread->conversation, $from, $mailbox->getEmails())) {
+                                // Member of a group the customer wrote to: keep the thread,
+                                // but do not let the sender replace the customer or change CC.
+                                $prev_thread_restricted = true;
+                            } else {
+                                $this->line('['.date('Y-m-d H:i:s').'] Sender '.$from.' is not a participant of the conversation found by Message-ID. Ignoring the thread.');
+                                $prev_thread = null;
+                                $is_reply = false;
+                            }
+                        }
+                    }
+
+                    // Agent's reply to the email notification.
+                    // 
+                    // If agent forwards email notification to another mailbox, create
+                    // a new conversation instead of adding agent's reply to the existing conversation.
+                    // https://github.com/freescout-help-desk/freescout/pull/5517
+                    // https://github.com/freescout-help-desk/freescout/issues/4515
+                    // 
+                    // For user replies to email notifications it's allowed to have prev_thread in
+                    // another mailbox as conversation can be moved.
+                    // https://github.com/freescout-helpdesk/freescout/issues/3455
+                    if ($prev_thread && !$message_from_customer) {
+                        if (// Subject looks like FWD:
+                            preg_match("/^[[:alpha:]]{1,3}\s*:(.*)/i", trim($subject ?? ''))
+                            // And reply sent to another mailbox.
+                            && $prev_thread->conversation->mailbox_id != $mailbox->id
+                        ) {
+                            $prev_thread = null;
+                            $is_reply = false;
+                            $message_from_customer = true;
+
+                            $this->line('['.date('Y-m-d H:i:s').'] Forwarded email notification detected. Creating a new conversation.');
+                            break;
                         }
                     }
 
@@ -766,14 +1105,6 @@ class FetchEmails extends Command
             //     continue;
             // }
 
-            // Webklex/php-imap returns object instead of a string.
-            $subject = $message->getSubject()."";
-
-            // Convert subject encoding
-            if (preg_match('/=\?[a-z\d-]+\?[BQ]\?.*\?=/i', $subject)) {
-                $subject = \Helper::iconvMimeDecode($subject);
-            }
-
             $to = $this->formatEmailList($message->getTo());
 
             $cc = $this->formatEmailList($message->getCc());
@@ -805,12 +1136,14 @@ class FetchEmails extends Command
                 $original_sender = $this->getOriginalSenderFromFwd($body);
                 
                 if ($original_sender) {
-                    // Check if sender is the existing user.
-                    $sender_is_user = User::nonDeleted()->where('email', $from)->exists();
+                    // Check if sender is the existing active user.
+                    // The From header is used, not Reply-To, which anyone can set to a user's address.
+                    $sender_is_user = $user_from && User::where('status', User::STATUS_ACTIVE)->where('email', $user_from)->exists();
                     // Check Alternate emails.
                     // https://github.com/freescout-help-desk/freescout/issues/5047
-                    if (!$sender_is_user) {
-                        $sender_is_user = User::findByAlternateEmail($from);
+                    if (!$sender_is_user && $user_from) {
+                        $alternate_user = User::findByAlternateEmail($user_from);
+                        $sender_is_user = $alternate_user && $alternate_user->isActive();
                     }
                     
                     if ($sender_is_user) {
@@ -829,7 +1162,23 @@ class FetchEmails extends Command
             // is mentioned as <test@example.org> and it will interpret it as a tag.
             // https://github.com/freescout-helpdesk/freescout/issues/4036
 
+            $full_body = $body;
+
             $body = $this->separateReply($body, $is_html, $is_reply, !$message_from_customer, (($message_from_customer && $prev_thread) ? $prev_thread->getMessageId($mailbox) : ''));
+
+            // Inline images which were referenced only in the quoted part of the email
+            // (removed by separateReply()) must not be saved as attachments.
+            if ($is_html) {
+                $attachments = $this->removeQuotedInlineAttachments($attachments, $full_body, $body);
+            }
+            $full_body = null;
+
+            // Files which the sender's mail client attached again
+            // (already received in this conversation) are not saved again.
+            // https://github.com/freescout-help-desk/freescout/issues/5311
+            if (config('app.fetch_skip_duplicate_attachments') && $prev_thread && count($attachments)) {
+                $attachments = $this->removeDuplicateAttachments($attachments, $prev_thread->conversation_id, $body);
+            }
 
             // Create customers
             $emails = array_merge(
@@ -868,6 +1217,7 @@ class FetchEmails extends Command
                 'attachments' => $attachments,
                 'message'     => $message,
                 'is_bounce'   => $is_bounce,
+                'keep_customer' => $prev_thread_restricted,
                 'message_from_customer' => $message_from_customer,
                 'user'        => $user,
                 'date'        => $date,
@@ -875,6 +1225,7 @@ class FetchEmails extends Command
 
             $new_thread = null;
             if ($message_from_customer) {
+                // SAVE CUSTOMER MESSAGE.
 
                 // We should import the message into other mailboxes even if previous thread is set.
                 // https://github.com/freescout-helpdesk/freescout/issues/3473
@@ -914,31 +1265,43 @@ class FetchEmails extends Command
 
                 if (\Eventy::filter('fetch_emails.should_save_thread', true, $data) !== false) {
                     // SendAutoReply listener will check bounce flag and will not send an auto reply if this is an auto responder.
-                    $new_thread = $this->saveCustomerThread($mailbox, $data['message_id'], $data['prev_thread'], $data['from'], $data['to'], $data['cc'], $data['bcc'], $data['subject'], $data['body'], $data['attachments'], $data['message']->getHeader(), $data['date']);
+                    // The bounce flag has to be set before the thread events are fired,
+                    // so it is passed to saveCustomerThread().
+                    $new_thread = $this->saveCustomerThread($mailbox, $data['message_id'], $data['prev_thread'], $data['from'], $data['to'], $data['cc'], $data['bcc'], $data['subject'], $data['body'], $data['attachments'], $data['message']->getHeader(), $data['date'], !empty($data['is_bounce']), !empty($data['keep_customer']));
                 } else {
                     $this->line('['.date('Y-m-d H:i:s').'] Hook fetch_emails.should_save_thread returned false. Skipping message.');
                     $this->setSeen($message, $mailbox);
                     return;
                 }
             } else {
+                // SAVE SUPPORT AGENT MESSAGE.
+
                 // Check if From is the same as user's email.
                 // If not we send an email with information to the sender.
-                if (!$user->hasEmail($from)) {
-                    $this->logError("Sender address {$from} does not match ".$user->getFullName()." user email: ".$user->email.". Add ".$user->email." to user's Alternate Emails in the users's profile to allow the user reply from this address.");
+                if (!$user_from || !$user->hasEmail($user_from)) {
+                    $this->logError("Sender address {$user_from} does not match ".$user->getFullName()." user email: ".$user->email.". Add {$user_from} to user's Alternate Emails in the users's profile to allow the user reply from this address.");
                     $this->setSeen($message, $mailbox);
 
                     // Send "Unable to process your update email" to user
-                    \App\Jobs\SendEmailReplyError::dispatch($from, $user, $mailbox)->onQueue('emails');
+                    SendEmailReplyError::dispatch($user_from ?: $from, $user, $mailbox)->onQueue('emails');
 
                     return;
                 }
 
-                // Save user thread only if there prev_thread is set.
+                // Save user thread only if there is prev_thread set.
                 // https://github.com/freescout-helpdesk/freescout/issues/3455
                 if (!$prev_thread) {
                     $this->logError("Support agent's reply to the email notification could not be processed as previous thread could not be determined.");
                     $this->setSeen($message, $mailbox);
+                    SendEmailReplyError::dispatch($from, $user, $mailbox, __("The conversation you replied to could not be found."))->onQueue('emails');
+                    return;
+                }
 
+                // Check user access to the mailbox and conversation.
+                if (!$user->can('view', $prev_thread->conversation)) {
+                    $this->logError("Support agent (ID: ".$user->id.") has no accesss to the conversation #".$prev_thread->conversation->number." anymore and can not reply to the conversation.");
+                    $this->setSeen($message, $mailbox);
+                    SendEmailReplyError::dispatch($from, $user, $mailbox, __("You no longer have access to the conversation you replied to. Please contact your administrator."))->onQueue('emails');
                     return;
                 }
 
@@ -963,7 +1326,15 @@ class FetchEmails extends Command
                 $this->logError('Error occurred processing message');
             }
         } catch (\Exception $e) {
-            $this->setSeen($message, $mailbox);
+            // The connection may be already closed or timed out (for example when
+            // the message is processed in the extra_import loop after disconnect),
+            // setSeen() must not break the whole fetching run.
+            // https://github.com/freescout-help-desk/freescout/issues/5724
+            try {
+                $this->setSeen($message, $mailbox);
+            } catch (\Exception $e_seen) {
+                $this->logError('Could not mark message as seen: '.$e_seen->getMessage());
+            }
             $this->logError(\Helper::formatException($e));
         }
     }
@@ -982,12 +1353,19 @@ class FetchEmails extends Command
         // Cut out the command, otherwise it will be recognized as an email.
         $body = preg_replace("/".self::FWD_AS_CUSTOMER_COMMAND."([\s<]+)/isu", '$1', $body);
 
+        // https://github.com/freescout-help-desk/freescout/issues/5480
+        // Strip mailto: prefix to avoid false positive match
+        $body = preg_replace("/mailto:/i", "", $body);
+        // Decode HTML entities so &lt;email&gt; becomes <email>
+        $body = html_entity_decode($body, ENT_QUOTES | ENT_HTML5, "UTF-8");
+        // Strip \@ prefix used in CSS CJK font names (e.g. \@DengXian) to avoid false positive match
+        $body = preg_replace("/\\\@/", "", $body);
+
         // Looks like email texts may appear in attributes:
         // https://github.com/freescout-helpdesk/freescout/issues/276
         // - :test@example.org
         // - <test@example.org>
         // - &lt;test@example.org&gt;
-
         preg_match("/[\"'<:;]([^\"'<:;!@\s]+@[^\"'>:&@\s]+)[\"'>:&]/", $body, $b);
 
         $email = $b[1] ?? '';
@@ -1000,15 +1378,35 @@ class FetchEmails extends Command
     public function saveBounceData($new_thread, $bounced_message_id, $from)
     {
         // Try to find bounced thread by Message-ID.
+        // Message-ID of the bounced email is taken from the incoming (unauthenticated) email,
+        // so it must be signed by FreeScout: the hash is verified the same way as for replies.
+        // The bounced thread must also belong to the mailbox the bounce has been fetched from.
         $bounced_thread = null;
         if ($bounced_message_id) {
             $prefixes = [
                 $this->formatMessageIdPrefix(\MailHelper::MESSAGE_ID_PREFIX_REPLY_TO_CUSTOMER),
                 $this->formatMessageIdPrefix(\MailHelper::MESSAGE_ID_PREFIX_AUTO_REPLY),
             ];
-            preg_match('/^('.implode('|', $prefixes).')\-(\d+)\-/', $bounced_message_id, $matches);
-            if (!empty($matches[2])) {
-                $bounced_thread = Thread::find($matches[2]);
+            preg_match('/^('.implode('|', $prefixes).')\-(\d+)\-([a-z0-9]+)(?:@|$)/', $bounced_message_id, $matches);
+            if (!empty($matches[2]) && !empty($matches[3])) {
+                // No backward compatibility for unsigned Message-IDs for security reasons.
+                if (strlen($matches[3]) == 16
+                    && \MailHelper::checkMessageIdHash($matches[3], \MailHelper::getMessageIdHash($matches[2]))
+                ) {
+                    $candidate_thread = Thread::find($matches[2]);
+
+                    if ($candidate_thread
+                        && $candidate_thread->conversation
+                        && $new_thread->conversation
+                        && (int)$candidate_thread->conversation->mailbox_id === (int)$new_thread->conversation->mailbox_id
+                    ) {
+                        $bounced_thread = $candidate_thread;
+                    } else {
+                        $this->line('['.date('Y-m-d H:i:s').'] Bounced thread does not belong to the mailbox the bounce was fetched from: '.$bounced_message_id);
+                    }
+                } else {
+                    $this->line('['.date('Y-m-d H:i:s').'] Invalid hash in the bounced Message-ID: '.$bounced_message_id);
+                }
             }
         }
 
@@ -1066,9 +1464,147 @@ class FetchEmails extends Command
     }
 
     /**
+     * Check if the email address participates in the conversation: it is
+     * the customer, one of the customer's emails or is mentioned in From, To,
+     * Cc or Bcc of any of the conversation's threads.
+     *
+     * @param Conversation $conversation
+     * @param string       $email
+     *
+     * @return bool
+     */
+    public function isConversationParticipant($conversation, $email)
+    {
+        $email = Email::sanitizeEmail($email);
+
+        if (!$conversation || !$email) {
+            return false;
+        }
+
+        $same = function ($value) use ($email) {
+            return $value && Email::sanitizeEmail($value) === $email;
+        };
+        $any = function ($values) use ($same) {
+            foreach ((array)$values as $value) {
+                if ($same($value)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if ($same($conversation->customer_email)
+            || $any($conversation->getCcArray())
+            || $any($conversation->getBccArray())
+        ) {
+            return true;
+        }
+
+        if ($conversation->customer_id
+            && Email::where('customer_id', $conversation->customer_id)->where('email', $email)->exists()
+        ) {
+            return true;
+        }
+
+        $threads = Thread::select(['id', 'from', 'to', 'cc', 'bcc'])
+            ->where('conversation_id', $conversation->id)
+            ->whereIn('type', [Thread::TYPE_MESSAGE, Thread::TYPE_CUSTOMER])
+            ->where('state', Thread::STATE_PUBLISHED)
+            ->get();
+
+        foreach ($threads as $thread) {
+            if ($same($thread->from)
+                || $any($thread->getTo())
+                || $any($thread->getCc())
+                || $any($thread->getBcc())
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Check if the email address is on a trusted internal domain (APP_TRUSTED_REPLY_DOMAINS)
+     * and someone on the customer side of the conversation has an address on the same domain:
+     * the customer, the customer's emails or addresses mentioned in customer's emails
+     * (From, To, Cc, Bcc), except for the mailbox's own addresses.
+     *
+     * It is used for replies from members of a group (Google Group, distribution list)
+     * the customer wrote to: such members are not listed in the conversation directly
+     * and the group membership can not be checked. A conversation found this way must
+     * not change its customer or CC.
+     * https://github.com/freescout-help-desk/freescout/issues/5898
+     *
+     * @param Conversation $conversation
+     * @param string       $email
+     * @param array        $own_emails  Mailbox email and aliases
+     *
+     * @return bool
+     */
+    public function isConversationColleague($conversation, $email, $own_emails = [])
+    {
+        $email = Email::sanitizeEmail($email);
+
+        if (!$conversation || !$email || !strstr($email, '@')) {
+            return false;
+        }
+
+        $domain = strtolower(substr(strrchr($email, '@'), 1));
+        $trusted_domains = array_map('strtolower', (array)config('app.trusted_reply_domains'));
+        if (!$domain || !in_array($domain, $trusted_domains)) {
+            return false;
+        }
+
+        $own_emails = array_map('strtolower', array_filter(array_map([Email::class, 'sanitizeEmail'], (array)$own_emails)));
+
+        $emails = array_merge(
+            [$conversation->customer_email],
+            $conversation->getCcArray(),
+            $conversation->getBccArray()
+        );
+
+        if ($conversation->customer_id) {
+            $emails = array_merge(
+                $emails,
+                Email::where('customer_id', $conversation->customer_id)->pluck('email')->toArray()
+            );
+        }
+
+        $threads = Thread::select(['id', 'from', 'to', 'cc', 'bcc'])
+            ->where('conversation_id', $conversation->id)
+            ->where('type', Thread::TYPE_CUSTOMER)
+            ->where('state', Thread::STATE_PUBLISHED)
+            ->get();
+
+        foreach ($threads as $thread) {
+            $emails = array_merge(
+                $emails,
+                [$thread->from],
+                (array)$thread->getTo(),
+                (array)$thread->getCc(),
+                (array)$thread->getBcc()
+            );
+        }
+
+        foreach ($emails as $value) {
+            $value = strtolower((string)Email::sanitizeEmail($value));
+            if (!$value || in_array($value, $own_emails) || !strstr($value, '@')) {
+                continue;
+            }
+            if (strtolower(substr(strrchr($value, '@'), 1)) === $domain) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Save email from customer as thread.
      */
-    public function saveCustomerThread($mailbox, $message_id, $prev_thread, $from, $to, $cc, $bcc, $subject, $body, $attachments, $headers, $date)
+    public function saveCustomerThread($mailbox, $message_id, $prev_thread, $from, $to, $cc, $bcc, $subject, $body, $attachments, $headers, $date, $is_bounce = false, $keep_customer = false)
     {
         // Fetch date & time setting.
         $use_mail_date_on_fetching = config('app.use_mail_date_on_fetching');
@@ -1078,17 +1614,28 @@ class FetchEmails extends Command
         $conversation = null;
         $prev_customer_id = null;
         if ($use_mail_date_on_fetching) {
-            $now = $date;
+            $now = $date->format('Y-m-d H:i:s');
         } else {
             $now = date('Y-m-d H:i:s');
         }
         $conv_cc = $cc;
         $prev_conv_cc = $conv_cc;
+        // To addresses which are added to the conversation CC.
+        $new_cc = array_diff($to, $mailbox->getEmails());
 
         // Customers are created before with email and name
         $customer = Customer::create($from);
         if ($prev_thread) {
             $conversation = $prev_thread->conversation;
+
+            // The sender is not listed in the conversation (a member of a group the customer wrote to):
+            // To and Cc of the email are not trusted, so the conversation CC stays as it was.
+            // https://github.com/freescout-help-desk/freescout/issues/5898
+            if ($keep_customer) {
+                $conv_cc = $conversation->getCcArray();
+                $prev_conv_cc = $conv_cc;
+                $new_cc = [];
+            }
 
             // If reply came from another customer: change customer, add original as CC.
             // If FreeScout will not change the customer, the reply will be shown 
@@ -1130,20 +1677,21 @@ class FetchEmails extends Command
         }
 
         // Save extra recipients to CC, but do not add the mailbox itself as a CC.
-        $conversation->setCc(array_merge($conv_cc, array_diff($to, $mailbox->getEmails())));
+        $conversation->setCc(array_merge($conv_cc, $new_cc));
         // BCC should keep BCC of the first email,
         // so we change BCC only if it contains emails.
-        if ($bcc) {
+        if ($bcc && !$keep_customer) {
             $conversation->setBcc($bcc);
         }
         $conversation->customer_email = $from;
         // Reply from customer makes conversation active.
         // If conversation is marked as Spam the status does not change.
         // https://github.com/freescout-help-desk/freescout/issues/5005
-        if ($conversation->status != Conversation::STATUS_ACTIVE && $conversation->status != Conversation::STATUS_SPAM) {
+        if (!$conversation->isActive() && !$conversation->isSpam()) {
             $conversation->status = \Eventy::filter('conversation.status_changing', Conversation::STATUS_ACTIVE, $conversation);
         }
-        $conversation->last_reply_at = $now;
+
+        $conversation->setLastReplyAt($now, Conversation::PERSON_CUSTOMER);
         $conversation->last_reply_from = Conversation::PERSON_CUSTOMER;
         // Reply from customer to deleted conversation should undelete it.
         if ($conversation->state == Conversation::STATE_DELETED) {
@@ -1175,6 +1723,13 @@ class FetchEmails extends Command
         $thread->updated_at = $now;
         if ($new) {
             $thread->first = true;
+        }
+        if ($is_bounce) {
+            // Mark the thread as a bounce before CustomerCreatedConversation / CustomerReplied
+            // events are fired, otherwise listeners (SendAutoReply) do not see the flag
+            // and send an auto reply to a bounce.
+            // The rest of the bounce data is saved later in saveBounceData().
+            $thread->updateSendStatusData(['is_bounce' => true]);
         }
         try {
             $thread->save();
@@ -1233,17 +1788,49 @@ class FetchEmails extends Command
             \Eventy::action('conversation.customer_replied', $conversation, $thread, $customer);
         }
 
-        // Conversation customer changed
-        // if ($prev_customer_id) {
-        //     event(new ConversationCustomerChanged($conversation, $prev_customer_id, $prev_customer_email, null, $customer));
-        // }
+        // Simply returning original customer is disabled for better security:
+        // https://github.com/freescout-help-desk/freescout/security/advisories/GHSA-j49f-9g94-3wh4
 
-        // Return original customer back.
+        // Change customer when reply to the conversation from a completely new email is received.
+        // Check From, To, Cc and Bcc in all previous threads.
         if ($prev_customer_id) {
-            $conversation->customer_id = $prev_customer_id;
-            $conversation->customer_email = $prev_customer_email;
-            $conversation->setCc(array_merge($prev_conv_cc, array_diff($to, $mailbox->getEmails())));
-            $conversation->save();
+            // A sender who is not listed in the conversation never replaces the customer.
+            $change_customer = !$keep_customer;
+
+            $prev_threads = Thread::select(['id', 'from', 'to', 'cc', 'bcc'])
+                ->where('conversation_id', $conversation->id)
+                ->whereIn('type', [Thread::TYPE_CUSTOMER, Thread::TYPE_MESSAGE])
+                ->get();
+
+            foreach ($prev_threads as $prev_thread) {
+                if (!$change_customer) {
+                    break;
+                }
+                if ($prev_thread->id == $thread->id) {
+                    continue;
+                }
+
+                // Sender has been already mentioned in the conversation -
+                // no need to change the customer.
+                if ($prev_thread->from == $from
+                    || in_array($from, $prev_thread->getTo())
+                    || in_array($from, $prev_thread->getCc())
+                    || in_array($from, $prev_thread->getBcc())
+                ) {
+                    $change_customer = false;
+                    break;
+                }
+            }
+
+            if ($change_customer) {
+                event(new ConversationCustomerChanged($conversation, $prev_customer_id, $prev_customer_email, null, $customer));
+            } else {
+                // Return original customer back.
+                $conversation->customer_id = $prev_customer_id;
+                $conversation->customer_email = $prev_customer_email;
+                $conversation->setCc(array_merge($prev_conv_cc, $new_cc));
+                $conversation->save();
+            }
         }
 
         return $thread;
@@ -1403,6 +1990,100 @@ class FetchEmails extends Command
         return $created_attachments;
     }
 
+    /**
+     * Remove inline images which are referenced (by cid) only in the quoted part
+     * of the email, i.e. in the part which has been cut off by separateReply().
+     * Otherwise such images become orphaned attachments of the thread.
+     *
+     * @param mixed  $attachments
+     * @param string $full_body   Body before separateReply().
+     * @param string $reply_body  Body after separateReply().
+     *
+     * @return array
+     */
+    public function removeQuotedInlineAttachments($attachments, $full_body, $reply_body)
+    {
+        $result = [];
+
+        foreach ($attachments as $attachment) {
+            $cid = trim((string)($attachment->id ?? ''), '<> ');
+
+            if ($cid !== ''
+                && stripos((string)($attachment->content_type ?? ''), 'image/') === 0
+                && stripos($full_body, 'cid:'.$cid) !== false
+                && stripos($reply_body, 'cid:'.$cid) === false
+            ) {
+                // Referenced only in the quoted text.
+                continue;
+            }
+
+            $result[] = $attachment;
+        }
+
+        return $result;
+    }
+
+    /**
+     * Remove attachments which are byte-identical to an attachment already
+     * received in the conversation. Inline images referenced in the body of
+     * the new message are kept: the message shows them.
+     *
+     * @param mixed  $attachments
+     * @param int    $conversation_id
+     * @param string $body Body of the new message (after separateReply()).
+     *
+     * @return array
+     */
+    public function removeDuplicateAttachments($attachments, $conversation_id, $body)
+    {
+        $existing = Attachment::whereIn('thread_id', Thread::where('conversation_id', $conversation_id)->pluck('id'))
+            ->get();
+
+        if (!count($existing)) {
+            return $attachments;
+        }
+
+        $existing_hashes = [];
+        $result = [];
+
+        foreach ($attachments as $attachment) {
+            $cid = trim((string)($attachment->id ?? ''), '<> ');
+
+            if ($cid !== '' && stripos((string)$body, 'cid:'.$cid) !== false) {
+                // Shown in the new message.
+                $result[] = $attachment;
+                continue;
+            }
+
+            $content = (string)$attachment->getContent();
+            $hash = null;
+            $duplicate = false;
+            // Only files of the same size are read and compared.
+            foreach ($existing->where('size', strlen($content)) as $existing_attachment) {
+                if (!isset($existing_hashes[$existing_attachment->id])) {
+                    $existing_hashes[$existing_attachment->id] = $existing_attachment->fileExists()
+                        ? md5((string)$existing_attachment->getFileContents())
+                        : '';
+                }
+                if ($hash === null) {
+                    $hash = md5($content);
+                }
+                if ($existing_hashes[$existing_attachment->id] !== ''
+                    && hash_equals($existing_hashes[$existing_attachment->id], $hash)
+                ) {
+                    $duplicate = true;
+                    break;
+                }
+            }
+
+            if (!$duplicate) {
+                $result[] = $attachment;
+            }
+        }
+
+        return $result;
+    }
+
     public function processAttachmentName($name)
     {
         // Fix for Webklex/laravel-imap.
@@ -1438,11 +2119,15 @@ class FetchEmails extends Command
         $result = '';
 
         // Can fix broken HTML, remove sensitive parts and etc.
-        $body = \Eventy::filter('fetch_emails.separate_reply.preprocess_body', $body);
+        $body = \Eventy::filter('fetch_emails.separate_reply.preprocess_body', $body ?? '');
 
         if ($is_html) {
+            // Remove Outlook "downlevel-revealed" conditional comments (<![if !vml]>...<![endif]>),
+            // preserving the data inside. Otherwise DOMDocument turns them into escaped text.
+            $body = preg_replace('/<!\[(?:if\s[^\]]*|endif)\]>/i', '', $body) ?: $body;
+
             // Extract body content from HTML
-            
+
             // Proton has it's own unique way of placing replies:
             // https://github.com/freescout-help-desk/freescout/issues/4537#issuecomment-2629836738
             if ($is_reply
@@ -1456,6 +2141,21 @@ class FetchEmails extends Command
             // Split by <html>
             $htmls = [];
             preg_match_all("/<html[^>]*>(.*?)<\/html>/is", $body, $htmls);
+
+            // Some clients (e.g. Yahoo Android) top-post the customer's new reply as plain
+            // HTML fragments before the first <html> block, which wraps only the quoted
+            // prior message. Here we prepend that pre-<html> content so it enters $result and the
+            // reply-separator logic can extract it correctly.
+            // https://github.com/freescout-help-desk/freescout/issues/5409
+            if (!empty($htmls[0])) {
+                $first_html_pos = mb_stripos($body, '<html');
+                if ($first_html_pos > 0) {
+                    $pre_html = mb_substr($body, 0, $first_html_pos);
+                    if (trim(strip_tags($pre_html))) {
+                        $result .= $pre_html;
+                    }
+                }
+            }
 
             if (empty($htmls[0])) {
                 $htmls[0] = [$body];
@@ -1491,6 +2191,17 @@ class FetchEmails extends Command
             // Check all separators and choose the shortest reply
             $reply_bodies = [];
 
+            // When a customer replies in Gmail inline (writes answers between
+            // the quoted paragraphs) the new text is located inside
+            // <div class="gmail_quote"> among the quoted blocks, and all separators
+            // (Gmail's one, fsReplyAbove, hashed separator, etc.) are found inside
+            // the quote too, so any of them would cut off the customer's answers.
+            // In such case the body is left as is.
+            // https://github.com/freescout-help-desk/freescout/issues/5825
+            if ($is_html && !$user_reply_to_notification && $this->hasGmailInlineReply($result)) {
+                return $result;
+            }
+
             $reply_separators = Mail::$alternative_reply_separators;
 
             if (!empty($this->mailbox->before_reply)) {
@@ -1504,6 +2215,7 @@ class FetchEmails extends Command
             }
 
             // Try to separate customer reply using hashed reply separator.
+            // No other reply separators are used in this case.
             // In this case some extra text may appear below customer's reply:
             //     On Thu, Jan 4, 2024 at 8:41 AM John Doe | Demo <test@example.org> wrote:
             if (config('app.alternative_reply_separation')) {
@@ -1523,6 +2235,14 @@ class FetchEmails extends Command
                     $parts = explode($reply_separator, $result);
                 }
                 if (count($parts) > 1) {
+                    // When replying to an email notification Outlook places its reply header
+                    // (<hr> + div#divRplyFwdMsg containing From/Sent/To/Subject) above the
+                    // quoted notification, i.e. above the separator, so it has to be removed
+                    // from the extracted reply separately.
+                    // https://github.com/freescout-help-desk/freescout/issues/5545
+                    if ($user_reply_to_notification) {
+                        $parts[0] = preg_replace('/<hr[^>]*>\s*<div[^>]+id="(?:x_)?divRplyFwdMsg".*$/is', '', $parts[0]) ?: $parts[0];
+                    }
                     // Check if part contains any real text.
                     $text = \Helper::htmlToText($parts[0]);
                     $text = trim($text);
@@ -1541,6 +2261,71 @@ class FetchEmails extends Command
         }
 
         return $result;
+    }
+
+    /**
+     * Detect Gmail inline reply: new text written between the quoted paragraphs,
+     * i.e. there is some content in <div class="gmail_quote"> after
+     * the first <blockquote> (in a regular reply there is nothing but the quote).
+     * https://github.com/freescout-help-desk/freescout/issues/5825
+     *
+     * @param string $html
+     *
+     * @return bool
+     */
+    public function hasGmailInlineReply($html)
+    {
+        if (!is_string($html) || stripos($html, 'gmail_quote') === false) {
+            return false;
+        }
+
+        $has_class = function ($node, $class) {
+            return $node->nodeType == XML_ELEMENT_NODE
+                && in_array($class, preg_split('/\s+/', trim($node->getAttribute('class'))));
+        };
+
+        $has_content = function ($node) {
+            if (preg_replace('/[\s\x{00A0}\x{200B}]+/u', '', $node->textContent)) {
+                return true;
+            }
+            if ($node->nodeType == XML_ELEMENT_NODE) {
+                if (in_array(strtolower($node->nodeName), ['img', 'table'])) {
+                    return true;
+                }
+                return $node->getElementsByTagName('img')->length > 0;
+            }
+            return false;
+        };
+
+        $dom = new \DOMDocument();
+        libxml_use_internal_errors(true);
+        $dom->loadHTML(\Symfony\Polyfill\Mbstring\Mbstring::mb_convert_encoding($html, 'HTML-ENTITIES', 'UTF-8') ?: $html, LIBXML_PARSEHUGE);
+        libxml_clear_errors();
+        libxml_use_internal_errors(false);
+
+        foreach ($dom->getElementsByTagName('div') as $div) {
+            if (!$has_class($div, 'gmail_quote')) {
+                continue;
+            }
+            $quote_found = false;
+            foreach ($div->childNodes as $child) {
+                if ($child->nodeType == XML_ELEMENT_NODE && strtolower($child->nodeName) == 'blockquote') {
+                    $quote_found = true;
+                    continue;
+                }
+                if (!$quote_found
+                    || ($child->nodeType != XML_ELEMENT_NODE && $child->nodeType != XML_TEXT_NODE)
+                    || ($child->nodeType == XML_ELEMENT_NODE && (strtolower($child->nodeName) == 'br' || $has_class($child, 'gmail_attr')))
+                ) {
+                    continue;
+                }
+                if ($has_content($child)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     public function replaceCidsWithAttachmentUrls($body, $attachments, $conversation, $prev_has_attachments)
@@ -1589,6 +2374,8 @@ class FetchEmails extends Command
             }
         }
 
+        // New message contains only embedded attachents -
+        // reset has_attachments flag for the conversation.
         if ($only_embedded_attachments 
             && $conversation 
             && $conversation->has_attachments
@@ -1654,6 +2441,18 @@ class FetchEmails extends Command
         return $attr;
     }
 
+    /**
+     * The same email may be fetched with different header sets (a copy from the Sent folder has only
+     * the minimal headers), so a different headers string alone does not make it a new email.
+     * It is new only if the Date differs too.
+     */
+    public static function isNewEmailWithSameMessageId($existing_headers, $new_headers)
+    {
+        return $existing_headers != $new_headers
+            && trim(\MailHelper::getHeader($existing_headers, 'Date'))
+                != trim(\MailHelper::getHeader($new_headers, 'Date'));
+    }
+
     public function headerToStr($header)
     {
         if (!is_string($header)) {
@@ -1672,12 +2471,12 @@ class FetchEmails extends Command
     public function sortMessage($messages)
     {
         $messages = $messages->sortBy(function ($message, $key) {
-            $date = $message->getDate();
+            $date = $this->attrToDate($message->getDate());
             if ($date) {
-                if (isset($message->getDate()->timestamp)) {
-                    return $message->getDate()->timestamp;
+                if (isset($date->timestamp)) {
+                    return $date->timestamp;
                 } else {
-                    return (string)$message->getDate();
+                    return (string)$date;
                 }
             } else {
                 return 0;
@@ -1713,10 +2512,27 @@ class FetchEmails extends Command
         }
     }
 
+    /**
+     * Check if the error means that the IMAP stream has timed out or was closed.
+     */
+    public function isStreamTimeout($error)
+    {
+        return is_string($error) && stripos($error, 'no response') !== false;
+    }
+
     public function setSeen($message, $mailbox)
     {
         $flag = \Eventy::filter('fetch_emails.set_seen_flag', ['Seen'], $message, $mailbox);
-        $message->setFlag($flag);
+
+        // Avoid unnecessary IMAP STORE and FETCH commands
+        // if the message already has all the flags.
+        $flags = $message->getFlags();
+        foreach ((array)$flag as $flag_name) {
+            if (!$flags->has(strtolower($flag_name))) {
+                $message->setFlag($flag);
+                break;
+            }
+        }
         \Eventy::action('fetch_emails.after_set_seen', $message, $mailbox, $this);
     }
 }

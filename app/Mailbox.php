@@ -16,6 +16,12 @@ class Mailbox extends Model
     public $rememberCacheDriver = 'array';
 
     /**
+     * State.
+     */
+    const STATE_ACTIVE = 1;
+    const STATE_ARCHIVED = 2;
+
+    /**
      * From Name: name that will appear in the From field when a customer views your email.
      */
     const FROM_NAME_MAILBOX = 1;
@@ -133,6 +139,8 @@ class Mailbox extends Model
     const DEFAULT_SIGNATURE = '<br><span style="color:#808080;">--<br>
 {%mailbox.name%}</span>';
 
+    const META_STATE = 'st';
+
     /**
      * Default values.
      */
@@ -149,7 +157,7 @@ class Mailbox extends Model
      *
      * @var [type]
      */
-    protected $fillable = ['name', 'email', 'aliases', 'aliases_reply', 'auto_bcc', 'from_name', 'from_name_custom', 'ticket_status', 'ticket_assignee', 'before_reply', 'signature', 'out_method', 'out_server', 'out_username', 'out_password', 'out_port', 'out_encryption', 'in_server', 'in_port', 'in_username', 'in_password', 'in_protocol', 'in_encryption', 'in_validate_cert', 'auto_reply_enabled', 'auto_reply_subject', 'auto_reply_message', 'office_hours_enabled', 'ratings', 'ratings_placement', 'ratings_text', 'imap_sent_folder'];
+    protected $fillable = ['name', 'email', 'aliases', 'aliases_reply', 'auto_bcc', 'from_name', 'from_name_custom', 'ticket_status', 'ticket_assignee', 'before_reply', 'signature', 'out_method', 'out_server', 'out_username', 'out_password', 'out_port', 'out_encryption', 'out_validate_cert', 'in_server', 'in_port', 'in_username', 'in_password', 'in_protocol', 'in_encryption', 'in_validate_cert', 'auto_reply_enabled', 'auto_reply_subject', 'auto_reply_message', 'office_hours_enabled', 'ratings', 'ratings_placement', 'ratings_text', 'imap_sent_folder'];
 
     protected static function boot()
     {
@@ -216,6 +224,23 @@ class Mailbox extends Model
             // do nothing if decrypt wasn't succefull
             return '';
         }
+    }
+
+    /**
+     * Get mailbox state: stored in meta for now.
+     */
+    public function getStateAttribute()
+    {
+        return $this->getMeta(self::META_STATE, self::STATE_ACTIVE);
+    }
+
+    public function setStateAttribute($value)
+    {
+        $value = (int)$value;
+        if (!in_array($value, [self::STATE_ACTIVE, self::STATE_ARCHIVED])) {
+            $value = self::STATE_ACTIVE;
+        }
+        $this->setMeta(self::META_STATE, $value);
     }
 
     /**
@@ -371,14 +396,18 @@ class Mailbox extends Model
     /**
      * Get folders available for the current user.
      */
-    public function getAssesibleFolders()
+    public function getAssesibleFolders($user = null)
     {
+        if (!$user) {
+            $user = auth()->user();
+        }
+
         $folders = $this->folders()
-            ->where(function ($query) {
+            ->where(function ($query) use ($user) {
                 $query->whereIn('type', \Eventy::filter('mailbox.folders.public_types', Folder::$public_types))
-                    ->orWhere(function ($query2) {
+                    ->orWhere(function ($query2) use ($user) {
                         $query2->whereIn('type', Folder::$personal_types);
-                        $query2->where(['user_id' => auth()->user()->id]);
+                        $query2->where(['user_id' => $user->id]);
                     });
             })
             ->orderBy('type')
@@ -403,12 +432,22 @@ class Mailbox extends Model
         }
     }
 
+    public function isActive()
+    {
+        return $this->state == self::STATE_ACTIVE;
+    }
+
+    public function isArchived()
+    {
+        return $this->state == self::STATE_ARCHIVED;
+    }
+
     /**
      * Is mailbox available for using.
      *
      * @return bool
      */
-    public function isActive()
+    public function isConnected()
     {
         return $this->isInActive() && $this->isOutActive();
     }
@@ -440,6 +479,12 @@ class Mailbox extends Model
      */
     public function isOutActive()
     {
+        $out_active = \Eventy::filter('mailbox.out_active', null, $this);
+
+        if (is_bool($out_active)) {
+            return $out_active;
+        }
+
         if ($this->out_method != self::OUT_METHOD_PHP_MAIL && $this->out_method != self::OUT_METHOD_SENDMAIL
             && (!$this->out_server /*|| !$this->out_username || !$this->out_password*/)
         ) {
@@ -543,6 +588,11 @@ class Mailbox extends Model
             } else {
                 $user = User::find($user_id);
             }
+        } else {
+            $user_id = $user->id;
+        }
+        if (!$user->isAdmin() && !$this->isActive()) {
+            return false;
         }
         $filter = \Eventy::filter('mailbox.user_has_access', -1, $this, $user);
         if ($filter != -1) {
@@ -562,7 +612,7 @@ class Mailbox extends Model
      *
      * @return array
      */
-    public function getMailFrom($from_user = null, $conversation = null)
+    public function getMailFrom($from_user = null, $conversation = null, $thread = null)
     {
         // Mailbox name by default
         $name = $this->name;
@@ -580,8 +630,8 @@ class Mailbox extends Model
         }
 
         return [
-            'address' => \Eventy::filter('mailbox.get_mail_from_address', $this->email, $from_user, $conversation),
-            'name' => \Eventy::filter('mailbox.get_mail_from_name', $name, $from_user, $conversation)
+            'address' => \Eventy::filter('mailbox.get_mail_from_address', $this->email, $from_user, $conversation, $thread, $this),
+            'name' => \Eventy::filter('mailbox.get_mail_from_name', $name, $from_user, $conversation, $thread, $this)
         ];
     }
 
@@ -811,7 +861,7 @@ class Mailbox extends Model
     }
 
     /**
-     * Get all active mailboxes.
+     * Get all active & connected mailboxes.
      *
      * @return [type] [description]
      */
@@ -822,7 +872,7 @@ class Mailbox extends Model
         // It is more effective to retrive all mailboxes and filter them in PHP.
         $mailboxes = self::all();
         foreach ($mailboxes as $mailbox) {
-            if ($mailbox->isActive()) {
+            if ($mailbox->isActive() && $mailbox->isConnected()) {
                 $active[] = $mailbox;
             }
         }
@@ -1100,10 +1150,50 @@ class Mailbox extends Model
         // $this->conversations()->delete();
         Conversation::deleteConversationsForever($conversation_ids);
 
+        $user_ids = $this->users()->pluck('users.id')->all();
         $this->users()->sync([]);
         $this->folders()->delete();
+        User::clearWebsiteNotificationsCacheForUsers($user_ids);
         // Maybe remove notifications on events in this mailbox?
 
         $this->delete();
+    }
+
+    // Purify signature HTML to avoid sending unsafe HTML to customers by email.
+    public static function sanitizeSignature($signature)
+    {
+        $signature = \Helper::purifyHtml($signature);
+        // Decode URL encoded variables back.
+        // https://github.com/freescout-help-desk/freescout/issues/5565
+        $signature = strtr($signature, [
+            '%7B%25' => '{%',
+            '%25%7D' => '%}',
+        ]);
+
+        return $signature;
+    }
+
+    public static function excludeArchived($mailboxes)
+    {
+        if (is_array($mailboxes)) {
+            // Array.
+            $found = false;
+            foreach ($mailboxes as $i => $mailbox) {
+                if ($mailbox->isArchived()) {
+                    $found = true;
+                    unset($mailboxes[$i]);
+                }
+            }
+            if ($found) {
+                $mailboxes = array_values($mailboxes);
+            }
+        } else {
+            // Collection.
+            $mailboxes = $mailboxes->reject(function ($mailbox) {
+                return $mailbox->isArchived();
+            })->values();
+        }
+
+        return $mailboxes;
     }
 }

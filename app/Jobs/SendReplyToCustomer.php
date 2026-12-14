@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Mail\ReplyToCustomer;
 use App\Customer;
+use App\Mailbox;
 use App\SendLog;
 use App\Thread;
 use App\Misc\SwiftGetSmtpQueueId;
@@ -25,6 +26,13 @@ class SendReplyToCustomer implements ShouldQueue
 
     // Recipient.
     public $customer;
+
+    // Needed to show proper signature when conversation is being moved between mailboxes.
+    public $mailbox_change_history = [];
+
+    // Mailbox the conversation was in when the reply was sent.
+    // https://github.com/freescout-help-desk/freescout/issues/4987
+    public $mailbox_id = null;
 
     private $failures = [];
     private $recipients = [];
@@ -54,6 +62,7 @@ class SendReplyToCustomer implements ShouldQueue
         $this->threads = $threads;
         // Recipient.
         $this->customer = $customer;
+        $this->mailbox_id = $conversation->mailbox_id ?? null;
     }
 
     /**
@@ -71,7 +80,18 @@ class SendReplyToCustomer implements ShouldQueue
             return;
         }
 
-        $mailbox = $this->conversation->mailbox;
+        // The job runs after the undo delay (or on a retry), and the conversation may have
+        // been moved to another mailbox in the meantime. We need to send from the mailbox the reply
+        // was written using its From address, SMTP settings and signature.
+        // We do it only on the first attempt: if sending failed or if the conversation was moved.
+        // Retries use the new mailbox.
+        $mailbox = null;
+        if ($this->mailbox_id && $this->mailbox_id != $this->conversation->mailbox_id && $this->attempts() <= 1) {
+            $mailbox = Mailbox::find($this->mailbox_id);
+        }
+        if (!$mailbox) {
+            $mailbox = $this->conversation->mailbox;
+        }
 
         // Mailbox may be deleted.
         if (!$mailbox) {
@@ -84,7 +104,7 @@ class SendReplyToCustomer implements ShouldQueue
             if ($forward_child_thread->isForwarded() && $forward_child_thread->getForwardParentConversation()) {
 
                 // Add replies from original conversation.
-                $forwarded_replies = $forward_child_thread->getForwardParentConversation()->getReplies();
+                $forwarded_replies = $forward_child_thread->getForwardParentConversation()->getThreads(null, null, [Thread::TYPE_CUSTOMER, Thread::TYPE_MESSAGE, Thread::TYPE_LINEITEM]);
                 $forwarded_replies = Thread::sortThreads($forwarded_replies);
                 $forward_parent_thread = Thread::find($forward_child_thread->getMetaFw(Thread::META_FORWARD_PARENT_THREAD_ID));
 
@@ -97,6 +117,22 @@ class SendReplyToCustomer implements ShouldQueue
                     }
                     $this->threads = $this->threads->merge($forwarded_replies);
                     $is_forward = true;
+
+                    // In order to show proper signature.
+                    // https://github.com/freescout-help-desk/freescout/issues/5419
+                    $new_mailbox_id = null;
+                    foreach ($this->threads as $reply) {
+                        if ($reply->action_type == Thread::ACTION_TYPE_MOVED_FROM_MAILBOX && is_numeric($reply->action_data)) {
+                            $new_mailbox_id = (int)$reply->action_data;
+                        }
+                        if ($reply->isReply() && $new_mailbox_id !== null) {
+                            $this->mailbox_change_history[$reply->id] = $new_mailbox_id;
+                            $new_mailbox_id = null;
+                        }
+                    }
+
+                    // Now remove line items.
+                    $this->threads = $this->threads->whereIn('type', [Thread::TYPE_CUSTOMER, Thread::TYPE_MESSAGE]);
                 }
             }
         }
@@ -144,11 +180,35 @@ class SendReplyToCustomer implements ShouldQueue
             }
         }
 
+        // The thread which the reply is sent in reply to.
+        // This is the last customer thread, and if there are no customer threads yet
+        // (conversation has been started by an agent and the customer has not replied),
+        // this is the previous reply sent by an agent. Without it follow-up emails have
+        // no In-Reply-To and References headers and are not threaded by the recipients.
+        // https://github.com/freescout-help-desk/freescout/issues/5726
+        $prev_reply_to_thread = $last_customer_thread;
+        if (!$new && !$prev_reply_to_thread) {
+            $i = 0;
+            foreach ($this->threads as $thread) {
+                if ($i > 0 && $thread->type == Thread::TYPE_MESSAGE) {
+                    $prev_reply_to_thread = $thread;
+                    break;
+                }
+                $i++;
+            }
+        }
+
         // In-Reply-To and References headers.
         $references = '';
-        if (!$new && !empty($last_customer_thread) && $last_customer_thread->message_id) {
+        if (!$new
+            && !empty($prev_reply_to_thread)
+            // Message-ID of a user thread is always generated.
+            && ($prev_reply_to_thread->isUserMessage() || $prev_reply_to_thread->message_id)
+        ) {
 
-            $headers['In-Reply-To'] = '<'.$last_customer_thread->message_id.'>';
+            // Always put real Message-ID into In-Reply-To field.
+            // https://github.com/freescout-help-desk/freescout/issues/5620
+            $headers['In-Reply-To'] = '<'.$prev_reply_to_thread->getMessageId().'>';
             //$headers['References'] = '<'.$last_customer_thread->message_id.'>';
             // https://github.com/freescout-helpdesk/freescout/issues/3175
             $i = 0;
@@ -163,7 +223,36 @@ class SendReplyToCustomer implements ShouldQueue
                 $i++;
             }
             if ($references_array) {
-                $references = '<'.implode('> <', array_reverse($references_array)).'>';
+                // Trim the list of References: some SMTP relays reject messages
+                // whose headers block exceeds 4096 chars.
+                // Preserve the first and the last reference.
+                // https://github.com/freescout-help-desk/freescout/issues/5542
+                $max_references_length = 1500;
+                $recent = [];
+                $recent[] = $references_array[0];
+                $length = strlen($references_array[0]) + 3;
+
+                foreach ($references_array as $i => $reference) {
+                    // The first and the last Reference are added manually.
+                    if ($i == 0 || $i == count($references_array)-1) {
+                        continue;
+                    }
+                    $length += strlen($reference) + 3;
+                    if ($length > $max_references_length) {
+                        break;
+                    }
+                    $recent[] = $reference;
+                }
+
+                // Append the last (unless it is the first one, already added above).
+                if (count($references_array) > 1 && !empty($references_array[count($references_array)-1])) {
+                    $recent[] = $references_array[count($references_array)-1];
+                }
+
+                // Oldest first, per RFC 5322 3.6.4.
+                $references_array = array_reverse($recent);
+
+                $references = '<'.implode('> <', $references_array).'>';
             }
             if ($references) {
                 $headers['References'] = $references;
@@ -175,7 +264,13 @@ class SendReplyToCustomer implements ShouldQueue
         if ($last_customer_thread) {
             $outloook_thread_index = $last_customer_thread->getHeader('Thread-Index');
             if (!empty($outloook_thread_index)) {
-                $headers['Thread-Index'] = $outloook_thread_index;
+                // A reply must extend the parent's conversation index with
+                // a 5-byte child block (MS-OXOMSG 2.2.1.3) rather than echo
+                // it verbatim, otherwise Outlook files the reply as a new
+                // conversation and the customer's original message is left
+                // on its own. Falls back to the verbatim copy if the value
+                // does not decode as a conversation index.
+                $headers['Thread-Index'] = self::extendThreadIndex($outloook_thread_index);
                 $outloook_thread_topic = $last_customer_thread->getHeader('Thread-Topic');
                 if ($outloook_thread_topic) {
                     $headers['Thread-Topic'] = $outloook_thread_topic;
@@ -224,7 +319,7 @@ class SendReplyToCustomer implements ShouldQueue
         }
 
         // Configure mail driver according to Mailbox settings
-        \MailHelper::setMailDriver($mailbox, $this->last_thread->created_by_user, $this->conversation);
+        \MailHelper::setMailDriver($mailbox, $this->last_thread->created_by_user, $this->conversation, $this->last_thread);
 
         // https://github.com/freescout-helpdesk/freescout/issues/3330
         if (!\MailHelper::$smtp_queue_id_plugin_registered) {
@@ -242,9 +337,18 @@ class SendReplyToCustomer implements ShouldQueue
             $this->customer_email = $this->last_thread->getToArray()[0] ?: $this->conversation->customer_email;
         }
 
-        // For phone conversations we may need to get customer email.
+        // Chat conversation: the reply is sent to the email address chosen
+        // by the agent (saved in the thread).
+        if ($this->conversation->isChat()) {
+            $chat_to_array = $this->last_thread->getToArray();
+            if (!empty($chat_to_array[0])) {
+                $this->customer_email = $chat_to_array[0];
+            }
+        }
+
+        // For phone and chat conversations we may need to get customer email.
         // https://github.com/freescout-helpdesk/freescout/issues/3270
-        if (!$this->customer_email && $this->conversation->isPhone()) {            
+        if (!$this->customer_email && ($this->conversation->isPhone() || $this->conversation->isChat())) {
             $this->customer_email = $this->conversation->customer->getMainEmail();
             if (!$this->customer_email) {
                 return;
@@ -304,7 +408,7 @@ class SendReplyToCustomer implements ShouldQueue
 
         $headers['X-FreeScout-Mail-Type'] = 'customer.message';
 
-        $reply_mail = new ReplyToCustomer($this->conversation, $this->threads, $headers, $mailbox, $subject, $threads_count);
+        $reply_mail = new ReplyToCustomer($this->conversation, $this->threads, $headers, $mailbox, $subject, $threads_count, $this->mailbox_change_history);
 
         $smtp_queue_id = null;
         
@@ -325,6 +429,8 @@ class SendReplyToCustomer implements ShouldQueue
                     ->causedBy($this->customer)
                     ->withProperties([
                         'error'    => $e->getMessage().'; File: '.$e->getFile().' ('.$e->getLine().')',
+                        'to'       => $this->customer_email,
+                        'conversation'   => '#'.$this->conversation->number.'-'.$this->last_thread->id,
                      ])
                     ->useLog(\App\ActivityLog::NAME_EMAILS_SENDING)
                     ->log(\App\ActivityLog::DESCRIPTION_EMAILS_SENDING_ERROR_TO_CUSTOMER);
@@ -480,7 +586,7 @@ class SendReplyToCustomer implements ShouldQueue
 
                 try {
                     // https://github.com/freescout-helpdesk/freescout/issues/3502
-                    $imap_sent_folder = mb_convert_encoding($imap_sent_folder, "UTF7-IMAP", "UTF-8");
+                    $imap_sent_folder = \Helper::mbConvertEncoding($imap_sent_folder, "UTF7-IMAP", "UTF-8");
 
                     // https://github.com/Webklex/php-imap/issues/380
                     if (method_exists($client, 'getFolderByPath')) {
@@ -579,11 +685,18 @@ class SendReplyToCustomer implements ShouldQueue
      */
     public function failed(\Exception $e)
     {
+        // failed() is called by unserializing the original queue payload.
+        if (!$this->last_thread && $this->threads && count($this->threads)) {
+            $this->threads = Thread::sortThreads($this->threads);
+            $this->last_thread = $this->threads->first();
+        }
+
         activity()
            ->causedBy($this->customer)
            ->withProperties([
                 'error'    => $e->getMessage().'; File: '.$e->getFile().' ('.$e->getLine().')',
                 'to'       => $this->customer_email,
+                'conversation'   => '#'.$this->conversation->number.'-'.($this->last_thread ? $this->last_thread->id : ''),
             ])
            ->useLog(\App\ActivityLog::NAME_EMAILS_SENDING)
            ->log(\App\ActivityLog::DESCRIPTION_EMAILS_SENDING_ERROR_TO_CUSTOMER);
@@ -611,5 +724,42 @@ class SendReplyToCustomer implements ShouldQueue
             }
             SendLog::log($this->last_thread->id, $this->message_id, $recipient, SendLog::MAIL_TYPE_EMAIL_TO_CUSTOMER, $status, $customer_id, null, $status_message, $smtp_queue_id);
         }
+    }
+
+    /**
+     * Append a 5-byte child block to an Outlook conversation index
+     * (Thread-Index header, MS-OXOMSG 2.2.1.3) so the reply nests under the
+     * customer's message instead of being read by Outlook as a new
+     * conversation. Header = 0x01 + 5 bytes of FILETIME (bits 16-55) + 16-byte
+     * GUID; each child = code(1 bit) + time delta(31) + random(4) + sequence(4).
+     * Returns the input unchanged when it does not decode as a valid index.
+     * https://github.com/freescout-help-desk/freescout/issues/4922
+     */
+    public static function extendThreadIndex($thread_index)
+    {
+        $raw = base64_decode(trim((string)$thread_index), true);
+        if ($raw === false || strlen($raw) < 22 || (strlen($raw) - 22) % 5 !== 0) {
+            return $thread_index;
+        }
+        // Header timestamp: FILETIME bits 16-55, big-endian, in bytes 1-5.
+        $hdr = unpack('Nhi/Clo', substr($raw, 1, 5));
+        $hdr_bits = ($hdr['hi'] << 8) | $hdr['lo'];
+        $now_ft = (int) round((microtime(true) + 11644473600) * 10000000);
+        $now_bits = ($now_ft >> 16) & 0xFFFFFFFFFF;
+        $delta = ($now_bits - $hdr_bits) << 16;
+        if ($delta < 0) {
+            $delta = 0;
+        }
+        $code = 0;
+        $diff = $delta >> 18;
+        if ($diff > 0x7FFFFFFF) {
+            $code = 1;
+            $diff = min($delta >> 23, 0x7FFFFFFF);
+        }
+        // 40-bit child block: code(1) | diff(31) | random(4) | sequence(4)=0
+        $block = (($code << 39) | ($diff << 8) | (random_int(0, 15) << 4)) & 0xFFFFFFFFFF;
+        $bytes = pack('C5', ($block >> 32) & 0xFF, ($block >> 24) & 0xFF, ($block >> 16) & 0xFF, ($block >> 8) & 0xFF, $block & 0xFF);
+
+        return base64_encode($raw.$bytes);
     }
 }
